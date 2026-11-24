@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <vector>
 
 namespace p2p::audio {
 
@@ -40,17 +39,20 @@ TimeStretch::Cut TimeStretch::accelerate(float* x, int n, int maxRemove, const P
     if (!cut.quiet) {
         // Coarse search on a ~4 kHz box-filtered copy, then refine at full rate.
         const int d = std::max(1, p.sampleRate / 4000);
-        const int m = (hi + win) / d, wd = win / d;
-        std::vector<float> dec(static_cast<size_t>(m));
+        // (hi + win) / d <= 2 x maxLag at 4 kHz: 120 at the default 15 ms.
+        // Fixed scratch: this runs on the audio callback.
+        constexpr int kMaxDecimated = 256;
+        float dec[kMaxDecimated];
+        const int m = std::min((hi + win) / d, kMaxDecimated), wd = win / d;
         for (int j = 0; j < m; ++j) {
             float s = 0;
             for (int k = 0; k < d; ++k) s += x[j * d + k];
-            dec[size_t(j)] = s / float(d);
+            dec[j] = s / float(d);
         }
         int bestCoarse = 0;
         double best = -2;
         for (int l = (minLag + d - 1) / d; l * d <= hi && l + wd <= m; ++l) {
-            const double c = normCorr(dec.data(), dec.data() + l, wd);
+            const double c = normCorr(dec, dec + l, wd);
             if (c > best) { best = c; bestCoarse = l; }
         }
         if (bestCoarse == 0) return cut;

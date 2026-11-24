@@ -92,25 +92,35 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
             the ratio was never exactly 1.0 (Catmull-Rom at a sweeping fractional phase = a mild,
             time-varying low-pass); excess drained at ≤ 2 % (60 ms took ~3 s, bigger backlogs
             ended in unfaded frame drops). Change: target = p95 + margin in samples (≥ 1 frame;
-            frames only for start/trim), playout aims 1 ms over it; ratio exactly 1.0 within
-            ±0.25/1 ms (hysteresis), the first unity pull lands the read position on a whole
-            sample, then output is bit-exact; ≥ 20 ms over target → NetEq-style accelerate: cut one
-            pitch period (2.5–15 ms lag, 4 kHz coarse + full-rate search over a fixed 15 ms window)
-            per callback when normalised correlation ≥ 0.9, any lag when quiet (< −50 dBFS), never
-            on noise/music; stops 2 ms over target. Start at 20 ms, not 5: cutting the +10 ms a
-            lost frame's underrun hold adds made the next loss underrun again (5 % loss: conceal
-            5.6 → 6.8 %). Test `test_playout_sim` (JB + controller + resampler in virtual time,
-            seeded exponential jitter, 8 seeds × 20 s, legacy mode = old control on the same
-            traces): mean latency LAN 27.7 → 24.2 ms, p95-8 ms jitter 40.9 → 37.8, p95-15 ms
-            46.5 → 44.8, ±300 ppm skew 32.1 → 31.0 / 30.1; concealment +0.0–0.14 points (p95-8:
-            0.25 → 0.37 %, p95-15: 1.09 → 1.23 %, 5 % loss: 5.47 → 5.75 %); ratio == 1.0 on 0 → 77 %
-            of LAN callbacks; 60 ms stall drained (latency within 5 ms of settled) 2.7 s → 0.25 s;
-            150 ms stall 29 → 0 hard drops (its ~2 s recovery is the 2 s jitter window the burst
-            inflates, same before). `test_time_stretch`: period-exact cut is lossless, voiced pulse
-            train keeps pitch with no step above the input's, noise and an inharmonic chord are
-            left alone. Not done: peak-hold target (adds delay); preemptive expand. **Open:** cuts
-            come after the APM render tap, so the AEC reference runs ahead by each cut (AEC is
-            off); listening test on real speech/music still to do.
+            frames only for start/trim), playout aims 1 ms + `DemandMargin` over it: (mean − p5)
+            of the decoded remainder at callback start (non-480 callbacks / non-unity ratio swing
+            the pull phase by up to a frame) + p95 of callback earliness against the device
+            clock — what the half-frame aim covered blindly, ~0 for steady 480-frame callbacks.
+            Ratio exactly 1.0 within ±0.25/1 ms (hysteresis), the first unity pull lands the read
+            position on a whole sample, then output is bit-exact; ≥ 20 ms over target →
+            NetEq-style accelerate: cut one pitch period (2.5–15 ms lag, 4 kHz coarse + full-rate
+            search over a fixed 15 ms window, no allocation) per callback when normalised
+            correlation ≥ 0.9, any lag when quiet (< −50 dBFS), never on noise/music; stops 2 ms
+            over target. Start at 20 ms, not 5: cutting the +10 ms a lost frame's underrun hold
+            adds made the next loss underrun again (5 % loss: conceal 5.6 → 6.8 %). Test
+            `test_playout_sim` (JB + controller + resampler in virtual time, seeded exponential
+            jitter, callback size 480/512/441 and 0–3 ms callback lateness, 8 seeds × 20 s,
+            legacy mode = old control on the same traces), mean latency legacy → now: LAN 27.7 →
+            24.8 ms, p95-5 35.4 → 34.7, p95-8 40.9 → 39.1, p95-15 46.5 → 46.5, ±300 ppm 32.1 →
+            32.2 / 32.0 → 31.3, 5 % loss 38.1 → 37.6, LAN 512-frame cb 32.5 → 30.5, 441-frame
+            29.7 → 27.8, 1 / 3 ms cb jitter 27.8 → 25.9 / 28.7 → 27.5, p95-5 + 512 cb 36.9 → 37.4
+            (only regression), p95-8 + 441 cb 42.6 → 39.8; concealment ≤ +0.12 points (p95-8 0.25
+            → 0.35 %, p95-8 + 441 0.19 → 0.31 %, others ≤ +0.05). A fixed 1 ms aim (first cut)
+            looked better on 480/steady (LAN 24.2) but regressed 441-frame callbacks (29.7 →
+            31.0 ms, conceal 0.08 → 0.15 %). Ratio == 1.0 on 0 → 67 % of LAN callbacks; 60 ms
+            stall drained (latency within 5 ms of settled) 2.7 s → 0.38 s; 150 ms stall 29 → 0
+            hard drops (its ~2 s recovery is the 2 s jitter window the burst inflates, same
+            before). `test_time_stretch`: period-exact cut is lossless, voiced pulse train keeps
+            pitch with no step above the input's, noise and an inharmonic chord are left alone.
+            Not done: peak-hold target (adds delay); preemptive expand. **Open:** the APM render
+            tap is in decodeOne(), before the cut, so the AEC reference holds each cut-away
+            period and runs ahead by it (AEC is off); decode-ahead steps the JB's pull-counted
+            timers up to 2x fast while draining; listening test on real speech/music still to do.
 - [x] **4 Camera video** — 1080p60 HEVC VA-API; pattern capture→decoded 12–13 ms. Camera path
       ≈ 52 ms of which ~26 ms camera/USB and ~13.5 ms CPU MJPEG decode.
 - [~] **5 Loss resilience** — done: NACK (sender keeps 1 s history; receiver retries ×3 spaced by

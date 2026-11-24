@@ -37,7 +37,8 @@ public:
     static constexpr int kToneHz = 500;       // 5 whole cycles per 10 ms frame
     // Playout aims at the jitter-buffer target plus this much decoded audio
     // (the frame-granular level already counts the frame about to be decoded;
-    // 1 ms keeps the read position clear of the next decode).
+    // 1 ms keeps the read position clear of the next decode), plus the
+    // measured DemandMargin for callback size and timing.
     static constexpr double kDesiredOverTargetSamples = 48;
     // Decoded audio an accelerate cut needs to search (2 x the 15 ms max lag).
     static constexpr int kAccelerateInputSamples = 1440;
@@ -102,7 +103,7 @@ private:
     void decodeOne(int64_t nowUs);
     void encodeAndSend();
     void analyse(const int16_t* pcm, int n);
-    PlayoutController::Decision playoutDecision();
+    PlayoutController::Decision playoutDecision(int64_t nowUs, int frames);
 
     Config cfg_;
     net::MediaTransport& transport_;
@@ -118,6 +119,7 @@ private:
     // audio-thread state
     DriftResampler playout_;          // decoded audio, drift-compensated on the way out
     PlayoutController rate_;
+    DemandMargin demand_;
     int16_t capFrame_[kFrameSamples]{};
     int capCount_ = 0;
     int64_t capStartUs_ = 0;

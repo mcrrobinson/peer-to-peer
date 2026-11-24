@@ -102,10 +102,13 @@ void AudioPipeline::process(const int16_t* in, int16_t* out, int frames)
     lastCallbackUs_ = now;
 
     // Playout first, so the echo source can loop it straight back.
-    const auto d = playoutDecision();
+    const auto d = playoutDecision(now, frames);
     if (d.accelerate > 0) {
         // Well over target: decode ahead (the jitter buffer holds plenty) so
-        // a full pitch-period search fits, then cut one period.
+        // a full pitch-period search fits, then cut one period. These extra
+        // pulls also step the jitter buffer's pull-counted timers (boost
+        // decay, trim hold), so those run up to ~2x fast while draining; the
+        // latency sample taken at decode time reads high by any later cut.
         auto level = [this] { std::lock_guard lock(jbMutex_); return jb_.levelFrames(); };
         while (playout_.editable() < kAccelerateInputSamples && level() >= 2) decodeOne(now);
         const auto cut = playout_.accelerate(d.accelerate);
@@ -188,7 +191,7 @@ void AudioPipeline::decodeOne(int64_t nowUs)
     playout_.push(pcm, n);
 }
 
-PlayoutController::Decision AudioPipeline::playoutDecision()
+PlayoutController::Decision AudioPipeline::playoutDecision(int64_t nowUs, int frames)
 {
     // Steer playout so that buffered audio (jitter buffer + decoded backlog)
     // tracks the jitter-buffer target (see PlayoutController).
@@ -198,8 +201,9 @@ PlayoutController::Decision AudioPipeline::playoutDecision()
         level = jb_.levelFrames();
         target = jb_.targetSamples();
     }
+    demand_.observe(nowUs, frames, playout_.buffered());
     const double buffered = double(level) * kFrameSamples + playout_.buffered();
-    const auto d = rate_.update(buffered, double(target) + kDesiredOverTargetSamples);
+    const auto d = rate_.update(buffered, double(target) + kDesiredOverTargetSamples + demand_.samples());
     ratio_.store(d.ratio, std::memory_order_relaxed);
     return d;
 }

@@ -59,6 +59,11 @@ struct SimConfig {
     double stallAtS = -1;        // network stall: everything sent in
     double stallMs = 0;          // [stallAt, stallAt + stallMs) arrives together at its end
     double callbackPhaseMs = 3.3;
+    // Device callbacks: |callbackFrames| per call (CoreAudio often uses
+    // 512, 44.1 kHz-native devices 441), each up to |callbackJitterMs| late
+    // (uniform) against a steady device clock.
+    int callbackFrames = 480;
+    double callbackJitterMs = 0;
     // The playout control before sample-resolution targets: desired level
     // = whole target frames + half a frame, no dead band, no accelerate.
     bool legacy = false;
@@ -72,6 +77,7 @@ struct SimResult {
     double drainMs = -1;         // after a stall: time until latency is back within 5 ms of settled
     double removedMs = 0;        // accelerate total
     uint64_t cuts = 0;
+    double marginMs = 0;         // mean DemandMargin
 };
 
 struct Arrival {
@@ -107,6 +113,9 @@ SimResult simulate(const SimConfig& c)
         pc.accelerateStartSamples = 1e12;
     }
     PlayoutController ctl(pc);
+    DemandMargin demand;
+    double marginSum = 0;
+    uint64_t marginN = 0;
     struct Lat { int64_t atUs; double ms; };
     std::vector<Lat> lat;
     uint64_t pulls = 0, bad = 0, unity = 0, callbacks = 0, removed = 0, cuts = 0;
@@ -114,7 +123,12 @@ SimResult simulate(const SimConfig& c)
 
     size_t next = 0;
     const int64_t endUs = int64_t(c.seconds * 1e6) - 200'000;
-    for (int64_t now = int64_t(c.callbackPhaseMs * 1000.0); now < endUs; now += kFrameUs) {
+    const int cb = c.callbackFrames;
+    std::vector<int16_t> out(size_t(cb), 0);
+    for (int64_t played = 0;; played += cb) {
+        const int64_t now = int64_t(c.callbackPhaseMs * 1000.0 + double(played) * 1e6 / kRate
+                                    + uni(rng) * c.callbackJitterMs * 1000.0);
+        if (now >= endUs) break;
         while (next < arrivals.size() && arrivals[next].atUs <= now) {
             EncodedFrame f;
             f.seq = arrivals[next].seq;
@@ -145,9 +159,11 @@ SimResult simulate(const SimConfig& c)
             rs.push(pcm, kFrame);
         };
         // --- mirrors AudioPipeline::playoutDecision() and process()
+        demand.observe(now, cb, rs.buffered());
+        if (!c.legacy) { marginSum += demand.samples(); ++marginN; }
         const double buffered = double(jb.levelFrames()) * kFrame + rs.buffered();
         const double desired = c.legacy ? double(jb.targetFrames()) * kFrame + kFrame / 2.0
-                                        : double(jb.targetSamples()) + kDesiredOverTarget;
+                                        : double(jb.targetSamples()) + kDesiredOverTarget + demand.samples();
         const auto d = ctl.update(buffered, desired);
         if (d.accelerate > 0) {
             while (rs.editable() < kAccelerateInput && jb.levelFrames() >= 2) decodeOne();
@@ -156,9 +172,8 @@ SimResult simulate(const SimConfig& c)
             removed += uint64_t(cut.removed);
             cuts += cut.removed > 0;
         }
-        while (rs.size() < rs.required(kFrame, d.ratio)) decodeOne();
-        int16_t out[kFrame];
-        rs.pull(out, kFrame, d.ratio);
+        while (rs.size() < rs.required(cb, d.ratio)) decodeOne();
+        rs.pull(out.data(), cb, d.ratio);
         if (jb.stats().decoded > 0) {
             ++callbacks;
             if (d.ratio == 1.0) ++unity;
@@ -182,6 +197,7 @@ SimResult simulate(const SimConfig& c)
     res.unityPct = callbacks ? 100.0 * double(unity) / double(callbacks) : 0;
     res.removedMs = double(removed) * 1000.0 / kRate;
     res.cuts = cuts;
+    res.marginMs = marginN ? marginSum / double(marginN) * 1000.0 / kRate : 0;
 
     if (c.stallAtS >= 0) {
         const int64_t burstUs = int64_t((c.stallAtS * 1000.0 + c.stallMs + c.baseDelayMs) * 1000.0);
@@ -203,7 +219,7 @@ SimResult simulate(const SimConfig& c)
 
 QString fmt(const char* name, const SimResult& r)
 {
-    return QString("%1: latency mean %2 p95 %3 ms | conceal %4% | drops %5 | ratio==1 %6% | drain %7 ms | accel %8 ms in %9 cuts")
+    return QString("%1: latency mean %2 p95 %3 ms | conceal %4% | drops %5 | ratio==1 %6% | drain %7 ms | accel %8 ms in %9 cuts | margin %10 ms")
         .arg(name, -12)
         .arg(r.latencyMeanMs, 0, 'f', 2)
         .arg(r.latencyP95Ms, 0, 'f', 2)
@@ -212,24 +228,25 @@ QString fmt(const char* name, const SimResult& r)
         .arg(r.unityPct, 0, 'f', 1)
         .arg(r.drainMs, 0, 'f', 0)
         .arg(r.removedMs, 0, 'f', 0)
-        .arg(r.cuts);
+        .arg(r.cuts)
+        .arg(r.marginMs, 0, 'f', 2);
 }
 
 struct Avg {
-    double lat = 0, p95 = 0, conceal = 0, unity = 0, drain = 0, removed = 0;
+    double lat = 0, p95 = 0, conceal = 0, unity = 0, drain = 0, removed = 0, margin = 0;
     uint64_t drops = 0, cuts = 0;
     int n = 0;
     void add(const SimResult& r)
     {
         lat += r.latencyMeanMs; p95 += r.latencyP95Ms; conceal += r.concealPct; unity += r.unityPct;
-        drain += r.drainMs; drops += r.dropped; removed += r.removedMs; cuts += r.cuts; ++n;
+        drain += r.drainMs; drops += r.dropped; removed += r.removedMs; cuts += r.cuts; margin += r.marginMs; ++n;
     }
     SimResult mean() const
     {
         SimResult r;
         r.latencyMeanMs = lat / n; r.latencyP95Ms = p95 / n; r.concealPct = conceal / n;
         r.unityPct = unity / n; r.drainMs = drain / n; r.dropped = drops;
-        r.removedMs = removed / n; r.cuts = cuts / uint64_t(n);
+        r.removedMs = removed / n; r.marginMs = margin / n; r.cuts = cuts / uint64_t(n);
         return r;
     }
 };
@@ -265,6 +282,15 @@ std::vector<Scenario> scenarios()
     add("skew+300", 1.0, [](SimConfig& c) { c.skewPpm = 300; });
     add("skew-300", 1.0, [](SimConfig& c) { c.skewPpm = -300; });
     add("loss5", 1.0, [](SimConfig& c) { c.lossRate = 0.05; });
+    // Device callback size and timing the arrival-based jitter estimate
+    // cannot see.
+    add("lan-cb512", 0.3, [](SimConfig& c) { c.callbackFrames = 512; });
+    add("lan-cb441", 0.3, [](SimConfig& c) { c.callbackFrames = 441; });
+    add("lan-cbjit1", 0.3, [](SimConfig& c) { c.callbackJitterMs = 1; });
+    add("lan-cbjit3", 0.3, [](SimConfig& c) { c.callbackJitterMs = 3; });
+    add("wifi5-cb512", 1.5, [](SimConfig& c) { c.callbackFrames = 512; });
+    add("wifi5-cbjit2", 1.5, [](SimConfig& c) { c.callbackJitterMs = 2; });
+    add("wifi8-cb441", 2.7, [](SimConfig& c) { c.callbackFrames = 441; });
     add("stall60", 0.3, [](SimConfig& c) { c.stallAtS = 8; c.stallMs = 60; });
     add("stall150", 0.3, [](SimConfig& c) { c.stallAtS = 8; c.stallMs = 150; });
     return v;
@@ -295,19 +321,40 @@ private slots:
 
     void steadyStateLatencyIsLower()
     {
-        // Sub-frame target and a 1 ms (not half-frame) decoded-backlog aim:
-        // ~1.5-3.5 ms lower mean delay at the same jitter. Less slack does
-        // cost some concealment at high jitter (~+0.1-0.2 points); the bound
-        // guards against more (e.g. accelerating away the +10 ms a loss's
-        // underrun hold adds: +1 point at 5 % loss).
-        for (const char* n : {"lan", "wifi-p95-5", "wifi-p95-8", "skew+300", "skew-300"}) {
+        // Sub-frame target and a 1 ms + DemandMargin (not half-frame)
+        // aim: lower mean delay where the callbacks leave slack unused (LAN,
+        // non-480 callbacks), never more than a little higher anywhere.
+        for (const char* n : {"lan", "wifi-p95-8", "lan-cb512", "lan-cb441", "lan-cbjit1", "wifi8-cb441"}) {
             QVERIFY2(now(n).latencyMeanMs < legacy(n).latencyMeanMs - 1.0,
                      qPrintable(QString("%1: %2 vs %3").arg(n).arg(now(n).latencyMeanMs).arg(legacy(n).latencyMeanMs)));
         }
-        for (const char* n : {"lan", "wifi-p95-5", "wifi-p95-8", "wan-p95-15", "skew+300", "skew-300", "loss5"}) {
-            QVERIFY2(now(n).concealPct < legacy(n).concealPct + 0.4,
+        const char* steady[] = {"lan", "wifi-p95-5", "wifi-p95-8", "wan-p95-15", "skew+300", "skew-300", "loss5",
+                                "lan-cb512", "lan-cb441", "lan-cbjit1", "lan-cbjit3", "wifi5-cb512", "wifi5-cbjit2",
+                                "wifi8-cb441"};
+        for (const char* n : steady) {
+            QVERIFY2(now(n).latencyMeanMs < legacy(n).latencyMeanMs + 0.5,
+                     qPrintable(QString("%1: %2 vs %3").arg(n).arg(now(n).latencyMeanMs).arg(legacy(n).latencyMeanMs)));
+        }
+        // Concealment: at most 1.5x (+0.03 points) and +0.2 points. Without
+        // the DemandMargin, 441-frame callbacks doubled it on LAN (0.08 ->
+        // 0.15 %); accelerating away the +10 ms a loss's underrun hold adds
+        // cost +1 point at 5 % loss.
+        for (const char* n : steady) {
+            const double bound = std::min(legacy(n).concealPct * 1.5 + 0.03, legacy(n).concealPct + 0.2);
+            QVERIFY2(now(n).concealPct <= bound,
                      qPrintable(QString("%1: %2% vs %3%").arg(n).arg(now(n).concealPct).arg(legacy(n).concealPct)));
         }
+    }
+
+    void demandMarginTracksCallbacks()
+    {
+        // Steady 480-frame callbacks need (almost) none; 512/441-frame ones
+        // about half a frame, as the old fixed aim assumed.
+        QVERIFY2(now("lan").marginMs < 1.0, qPrintable(QString::number(now("lan").marginMs)));
+        QVERIFY2(now("lan-cb512").marginMs > 3.5, qPrintable(QString::number(now("lan-cb512").marginMs)));
+        QVERIFY2(now("lan-cb441").marginMs > 3.5, qPrintable(QString::number(now("lan-cb441").marginMs)));
+        QVERIFY2(now("lan-cbjit3").marginMs > now("lan-cbjit1").marginMs + 0.5,
+                 qPrintable(QString("%1 vs %2").arg(now("lan-cbjit3").marginMs).arg(now("lan-cbjit1").marginMs)));
     }
 
     void steadyStatePlaysAtUnity()
