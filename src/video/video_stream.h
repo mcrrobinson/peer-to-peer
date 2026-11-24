@@ -59,6 +59,32 @@ enum class VideoFeedback : uint8_t { PictureLoss = 1, Nack = 2, Recover = 3 };
 // get more because losing one costs a full refresh.
 double autoFecRate(double loss, bool keyframe);
 
+// The auto FEC rate for one frame, given what a NACK repair costs. A NACK
+// answer takes ~1.5 RTT (+ detection); when that fits inside one frame
+// interval (LAN) a repaired P frame is shown before the next one is due, so
+// P frames get no FEC and resends do the work. Keyframes and recovery
+// frames keep the loss rate (losing one costs another round trip or a
+// refresh). Above a frame interval the loss rate grows with the repair
+// time in frame intervals (x1..x3): each frame left to NACK then holds up
+// that many frames. Without NACK, or before an RTT is known: autoFecRate.
+struct FecPolicyInput {
+    double loss = 0;
+    int64_t srttUs = 0;  // media-path RTT, 0 = unknown
+    int64_t frameUs = 0; // frame interval
+    bool keyframe = false;
+    bool recovery = false; // predicts from an older frame after a loss
+    bool nack = true;      // the sender resends on request
+};
+double fecPolicyRate(const FecPolicyInput& in);
+
+// The receiver's loss timing for a media-path RTT: NACK spacing / tries and
+// how long a hole may hold up decoding before the frame counts as lost.
+struct ReceiverTiming {
+    FrameAssembler::NackPolicy nack;
+    int64_t graceUs = 0;
+};
+ReceiverTiming receiverTiming(int64_t rttUs);
+
 // Hybrid FEC: does per-frame Reed-Solomon at |rate| for a frame of
 // |frameBytes| cost at most |cap| x its data fragments once rounded up to
 // whole parity fragments per block?

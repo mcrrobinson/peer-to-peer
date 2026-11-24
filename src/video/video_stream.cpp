@@ -68,6 +68,32 @@ double autoFecRate(double loss, bool keyframe)
     return keyframe ? std::min(0.6, base * 1.5) : base;
 }
 
+double fecPolicyRate(const FecPolicyInput& in)
+{
+    const bool important = in.keyframe || in.recovery;
+    const double base = autoFecRate(in.loss, important);
+    if (!in.nack || in.srttUs <= 0 || in.frameUs <= 0 || base <= 0) return base;
+    const int64_t repairUs = in.srttUs * 3 / 2 + 4'000;
+    // Heavy loss also takes resends: keep FEC.
+    if (repairUs <= in.frameUs) return important || in.loss > 0.1 ? base : 0.0;
+    const double scale = std::clamp(double(repairUs) / double(in.frameUs), 1.0, 3.0);
+    return std::min(important ? 0.6 : 0.5, base * scale);
+}
+
+ReceiverTiming receiverTiming(int64_t rttUs)
+{
+    const int64_t rtt = std::max<int64_t>(rttUs, 0);
+    ReceiverTiming t;
+    t.nack.retryUs = std::max<int64_t>(3'000, rtt * 3 / 2 + 2'000);
+    // How long a hole may hold up decoding (unchanged by the retries
+    // below): room for three requests, at least 20 ms.
+    t.graceUs = std::clamp<int64_t>(t.nack.reorderUs + 3 * t.nack.retryUs + rtt / 2, 20'000, 300'000);
+    // Keep asking until then: a loss burst can take the first few resends
+    // too, and giving up early costs a keyframe. (Slow links: still 3.)
+    t.nack.maxTries = std::max(3, int((t.graceUs - t.nack.reorderUs) / t.nack.retryUs));
+    return t;
+}
+
 // ============================================================ send
 
 VideoSendStream::VideoSendStream(VideoStreamConfig cfg, media::StreamSelection sel, net::MediaTransport& t,
@@ -382,7 +408,15 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     // leave room for the parity framing.
     windowFec_.setWindow(std::clamp(fps / 20 + 1, 2, 8));
     const size_t maxPayload = net::wire::kMaxPayload - (window ? WindowFecEncoder::overhead(windowFec_.window()) : 0);
+    FecPolicyInput fecIn;
+    fecIn.loss = lossEstimate_.load();
+    fecIn.srttUs = rtt;
+    fecIn.frameUs = 1'000'000 / fps;
+    fecIn.recovery = recovering;
+    fecIn.nack = cfg_.nack;
     const bool ok = encoder_->encode(*in, key, [&](const uint8_t* data, size_t size, bool isKey) {
+        fecIn.keyframe = isKey;
+        const double autoRate = std::min(fecPolicyRate(fecIn), fecCap_);
         wasKey |= isKey;
         bytes += size;
         if (!encodedUs) encodedUs = nowUs();
@@ -395,12 +429,12 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
         switch (cfg_.fec) {
         case VideoStreamConfig::Fec::Off: break;
         case VideoStreamConfig::Fec::Auto:
-            opt.fecRate = std::min(autoFecRate(lossEstimate_.load(), isKey), fecCap_);
+            opt.fecRate = autoRate;
             break;
         case VideoStreamConfig::Fec::Fixed: opt.fecRate = cfg_.fecFixedRate; break;
-        case VideoStreamConfig::Fec::Window: fecRate = std::min(autoFecRate(lossEstimate_.load(), isKey), fecCap_); break;
+        case VideoStreamConfig::Fec::Window: fecRate = autoRate; break;
         case VideoStreamConfig::Fec::Hybrid:
-            fecRate = std::min(autoFecRate(lossEstimate_.load(), isKey), fecCap_);
+            fecRate = autoRate;
             if (perFrameFecFits(size, maxPayload, fecRate, fecCap_)) {
                 opt.fecRate = fecRate;
                 ++perFrameFrames;
@@ -613,15 +647,9 @@ void VideoReceiveStream::decodeLoop()
         // Media-path RTT (it includes pacer and bottleneck queues), not just
         // the control channel's: a resend can't come back sooner than that.
         const int64_t rtt = std::max<int64_t>({rttUs_.load(), transport_.ccStats().srttUs, 0});
-        FrameAssembler::NackPolicy policy;
-        policy.retryUs = std::max<int64_t>(3'000, rtt * 3 / 2 + 2'000);
-        // How long a hole may hold up decoding (unchanged by the retries
-        // below): room for three requests, at least 20 ms.
-        const int64_t nackGrace =
-            std::clamp<int64_t>(policy.reorderUs + 3 * policy.retryUs + rtt / 2, 20'000, 300'000);
-        // Keep asking until then: a loss burst can take the first few resends
-        // too, and giving up early costs a keyframe. (Slow links: still 3.)
-        policy.maxTries = std::max(3, int((nackGrace - policy.reorderUs) / policy.retryUs));
+        const ReceiverTiming timing = receiverTiming(rtt);
+        const FrameAssembler::NackPolicy& policy = timing.nack;
+        const int64_t nackGrace = timing.graceUs;
         {
             std::unique_lock l(m_);
             // Short timeout: the NACK and grace timers run off this loop.
