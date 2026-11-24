@@ -12,8 +12,16 @@ namespace p2p::video {
 // when its picture changes, and its rung does not sag while it idles); what
 // an idle screen leaves unused is lent to the camera:
 //  * busy screen (or only just started): camera gets 1 - screenShare;
-//  * idle screen: camera gets 1 - reserve, the reserve covering the idle
-//    screen's repeats and small changes.
+//  * idle screen: camera gets 1 - reserve - lendHeadroom, the reserve
+//    covering the idle screen's repeats and small changes.
+// The video budget is the controller's target minus audio, and video
+// leaves as unpaced line-rate bursts unless the controller saw congestion
+// recently; audio is never paced and queues behind those bursts at the
+// bottleneck. The static camera share kept its bursts small, so lending
+// costs audio delay variation (a jitter-buffer step, late packets) unless
+// the lent camera is paced: lending() says when the caller should pace, and
+// lendHeadroom is never lent, so camera + reserve stays short of the
+// target.
 // The screen counts as busy for |quietUs| after any frame that would take
 // the reserve more than |burstUs| to carry, or while its rate over the last
 // second (x |headroom|) exceeds the reserve. Asymmetric: the camera gives
@@ -26,6 +34,7 @@ public:
     struct Config {
         double screenShare = 0.65;  // of the video budget while both send and the screen is busy
         double reserve = 0.15;      // kept for an idle screen
+        double lendHeadroom = 0.10; // never lent: margin for bursts, packet overhead, audio jitter
         double headroom = 1.3;      // on the idle screen's measured rate
         int64_t burstUs = 50'000;   // a frame larger than the reserve carries in this wakes the screen
         int64_t quietUs = 3'000'000; // idle this long before lending
@@ -41,6 +50,9 @@ public:
     void onSent(Stream s, size_t bytes, double videoBps, int64_t nowUs);
     // Share of the video budget |s| may use now.
     double share(Stream s, int64_t nowUs);
+    // The camera is using a lent budget: pace video, or its bigger frames
+    // burst into the bottleneck ahead of audio.
+    bool lending(int64_t nowUs) const;
 
 private:
     bool screenIdle(int64_t nowUs) const;

@@ -222,7 +222,13 @@ void VideoSendStream::stop()
         source_.reset();
     }
     running_ = false;
+    setPaceForLend(false);
     FrameHub::instance().clear(previewName_);
+}
+
+void VideoSendStream::setPaceForLend(bool on)
+{
+    if (pacingForLend_.exchange(on) != on) transport_.setPaceAlways(on);
 }
 
 bool VideoSendStream::openEncoder(const Rung& r, int fps)
@@ -312,6 +318,8 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
         // What the controller leaves for this encoder: minus audio, minus FEC overhead.
         const double avail = double(transport_.targetBps() - transport_.streamBps(net::wire::kAudio));
         const double share = alloc_ ? alloc_->share(role_, now) : 1.0;
+        // A camera on a lent budget is paced (see ShareAllocator).
+        if (alloc_ && role_ == ShareAllocator::Stream::Camera) setPaceForLend(alloc_->lending(now));
         availBps_ = std::max(0.0, avail);
         const double budget = std::max(0.0, avail) * share / (1.0 + lastFecRate_) / 1000.0;
         if (ladder_->update(budget, now)) {

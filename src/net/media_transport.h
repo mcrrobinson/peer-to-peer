@@ -63,7 +63,8 @@ private:
 // logged on send, the peer's feedback updates the controller, and video
 // reads the target rate. sendPaced() goes through a pacer that is only
 // active while the controller sees the link as the bottleneck; otherwise
-// it sends immediately like send(). Packets that waited longer than 200 ms
+// it sends immediately like send() -- unless a caller asked to pace always
+// (setPaceAlways). Packets that waited longer than 200 ms
 // in the pacer are dropped: the receiver has given up (or is about to give
 // up) on their frame, and sending them would only add delay.
 class MediaTransport {
@@ -129,6 +130,10 @@ public:
     int64_t streamBps(uint8_t streamId) const;
     cc::CongestionController::Stats ccStats() const;
     int64_t pacerQueueUs() const; // time to drain what the pacer holds
+    // Pace sendPaced() traffic at the controller's pacing rate even without
+    // a congestion signal: unpaced, a large stream's frames leave as line-rate
+    // bursts that unpaced audio queues behind at the bottleneck.
+    void setPaceAlways(bool on);
 
 private:
     static constexpr size_t kMaxDatagram = wire::kHeaderSize + wire::kMaxPayload + wire::kTagSize;
@@ -176,6 +181,7 @@ private:
     cc::CongestionController cc_;
     bool ccEnabled_ = true;
     std::atomic<int64_t> pacingBps_{0};
+    bool paceAlways_ = false; // ccMutex_
     cc::FeedbackBuilder feedback_; // receive thread only
     int64_t lastFeedbackUs_ = 0;
 

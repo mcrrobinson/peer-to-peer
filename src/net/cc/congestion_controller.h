@@ -28,7 +28,8 @@ namespace p2p::net::cc {
 //    while the sender isn't using what it has (app limited).
 //
 // Pacing is requested only within 10 s of a congestion signal (the link is
-// the bottleneck); otherwise packets go out as bursts.
+// the bottleneck); otherwise packets go out as bursts. pacingRateBps() is
+// the rate it paces at, for a caller that wants pacing regardless.
 //
 // Not thread-safe; times are on the sender's monotonic clock except the
 // arrival times inside the feedback.
@@ -58,6 +59,7 @@ public:
 
     int64_t targetBps() const { return target_; }
     int64_t pacingBps(int64_t nowUs) const;   // 0 = send bursts
+    int64_t pacingRateBps() const;            // what pacingBps() paces at when it does
     int64_t streamBps(uint8_t stream) const;  // recent send rate of one stream (incl. headers)
     Stats stats(int64_t nowUs) const;
 

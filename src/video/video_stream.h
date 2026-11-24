@@ -134,6 +134,8 @@ private:
     std::shared_ptr<ShareAllocator> alloc_;
     ShareAllocator::Stream role_ = ShareAllocator::Stream::Camera;
     double availBps_ = 0; // the video budget (target - audio) the last frame was sized for
+    std::atomic<bool> pacingForLend_{false}; // camera: asked the transport to pace while lent
+    void setPaceForLend(bool on);
     int ladderSrcW_ = 0, ladderSrcH_ = 0;
     std::unique_ptr<VideoEncoder> encoder_;
     bool encoderFailed_ = false;

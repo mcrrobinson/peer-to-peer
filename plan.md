@@ -157,6 +157,13 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       IDRs), wake max 71 → 86 ms, queue max 65 → 75 ms. Typing alone stays busy: identical to
       before. A wake counts as a failed probe in `RungSelector`, so the camera's backoff (10–80 s)
       also damps re-borrowing. Simulated only; not yet checked in a real call.
+      **Audio fix** (2026-11-24): the first real call (3 Mbps / 10 ms, 1080p camera) showed camera
+      317 → 631 kbps but audio latency 42 → 54 ms, concealment 0.3 → 1%: video goes out unpaced
+      unless the controller saw congestion, and audio (never paced) queued at the bottleneck behind
+      the lent camera's twice-as-big bursts. Now the camera paces (`setPaceAlways`, the controller's
+      1.5× target) while lent, and lends only 75% (10% headroom never lent). `splitWhileScreenIdles`
+      models the jitter buffer (p95 of 2 s + 2 ms): 3 Mbps — depth 10.7 → 11.0 ms unpaced, 8.4 paced,
+      late 0.87 → 1.28 → 0.84%; 6 Mbps — 9.4 → 14.8 → 9.4 ms, 0.71 → 1.30 → 0.70%.
 - [ ] **8 AV1 + negotiation matrix** — *skipped for now (user, 2026-11-22); phase 9 next.* SVT-AV1 RTC preset with screen-content tools, dav1d,
       hardware AV1 where present; exercise every encoder/decoder pairing end to end.
 - [x] **9 Latency work** — sub-frame slice send, zero-copy (V4L2/DMA-BUF→VA-API, VA-API→RHI),

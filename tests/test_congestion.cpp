@@ -64,6 +64,16 @@ struct LinkSim {
     double sumQueue = 0;
     uint64_t queueSamples = 0, lost = 0, targetSamples = 0;
     double sumTarget = 0;
+    // Bottleneck queueing of every audio packet (callers clear it).
+    std::vector<int64_t> audioQueueUs;
+    // As MediaTransport::setPaceAlways: pace at the controller's rate even
+    // without a congestion signal.
+    bool paceAlways = false;
+    int64_t pacing() const
+    {
+        const int64_t p = cc.pacingBps(now);
+        return p == 0 && paceAlways ? cc.pacingRateBps() : p;
+    }
 
     void enqueue(size_t bytes, uint8_t stream, uint64_t tag)
     {
@@ -73,7 +83,7 @@ struct LinkSim {
     // Time the pacer needs to drain what it holds (0 when not pacing).
     int64_t pacerQueueUs() const
     {
-        const int64_t pace = cc.pacingBps(now);
+        const int64_t pace = pacing();
         return pace ? int64_t(double(pacerBytes) * 8e6 / double(pace)) : 0;
     }
 
@@ -96,6 +106,7 @@ struct LinkSim {
         const int64_t twoPackets = int64_t(2 * 1468 * 8e6 / double(cfg.rateBps));
         const bool ce = cfg.ceThresholdUs > 0 && queued > std::max(cfg.ceThresholdUs, twoPackets);
         if (ce) ++w.ceMarked;
+        if (stream == 0) audioQueueUs.push_back(queued);
         inFlight.push_back({linkFreeUs + cfg.delayUs, pn, uint8_t(ce ? 3 : 1), tag});
         sumQueue += double(queued);
         w.maxQueueUs = std::max(w.maxQueueUs, double(queued));
@@ -120,7 +131,7 @@ struct LinkSim {
             }
             nextFrameUs = now + 1'000'000 / cfg.fps;
         }
-        const int64_t pace = cc.pacingBps(now);
+        const int64_t pace = pacing();
         while (!pacerQueue.empty() && (pace == 0 || pacerNextUs <= now)) {
             const Queued q = pacerQueue.front();
             pacerQueue.pop_front();
@@ -180,7 +191,9 @@ void report(const char* label, const LinkSim& s, const LinkSim::Window& w)
 // controller's video budget through its own RungSelector. The screen follows
 // a script of phases: idle (a ~150-byte repeat once a second), typing (a
 // change every 200 ms) and motion (every frame at the rung rate); the first
-// change after idle costs 3x a frame.
+// change after idle costs 3x a frame. |cameraFill| scales the camera's
+// frames below its rung (VideoToolbox on a still camera scene undershoots
+// its target, measured ~0.6x), which leaves the controller app limited.
 struct SplitSim {
     enum class Screen { Idle, Typing, Motion };
     struct Phase { Screen mode; int64_t us; };
@@ -204,10 +217,14 @@ struct SplitSim {
         double screenMeanMs = 0, screenP95Ms = 0; // every changed screen frame
         int wakeLost = 0;
         double maxQueueMs = 0, lossRate = 0;
+        // What video bursts do to audio at the bottleneck: its queueing, and
+        // a model of audio::JitterBuffer (depth = p95 of the last 2 s + 2 ms):
+        // mean depth, and packets later than it (a concealment or a boost).
+        double audioP99Ms = 0, audioDepthMs = 0, audioLatePct = 0;
     };
 
-    explicit SplitSim(int64_t linkBps)
-        : sim(config(linkBps)), camera(buildLadder(12000, 300, 1280, 720, 30), 30),
+    explicit SplitSim(int64_t linkBps, double fill = 1.0)
+        : cameraFill(fill), sim(config(linkBps)), camera(buildLadder(12000, 300, 1280, 720, 30), 30),
           screen(buildLadder(10000, 300, 1920, 1080, 10), 30)
     {
         sim.source = [this] { tick(); };
@@ -233,6 +250,7 @@ struct SplitSim {
         const uint64_t camKey0 = camera.keyframes, skip0 = camera.skipped + screen.skipped;
         sim.w = {};
         sim.lost = 0;
+        sim.audioQueueUs.clear();
         for (const auto& p : script) runPhase(p);
         Result r;
         r.idleCameraKbps = idleSamples ? idleKbpsSum / double(idleSamples) : 0;
@@ -254,9 +272,11 @@ struct SplitSim {
         }
         r.maxQueueMs = sim.w.maxQueueUs / 1000;
         r.lossRate = sim.w.sent ? double(sim.lost) / double(sim.w.sent) : 0;
+        audioStats(r);
         return r;
     }
 
+    double cameraFill;
     LinkSim sim;
     Encoder camera, screen;
 
@@ -270,6 +290,32 @@ private:
     uint64_t idleSamples = 0;
     int wakes = 0;
     std::vector<double> wakeMs, screenMs;
+
+    void audioStats(Result& r) const
+    {
+        std::vector<double> ms;
+        for (int64_t q : sim.audioQueueUs) ms.push_back(double(q) / 1000.0);
+        if (ms.empty()) return;
+        auto sorted = ms;
+        std::sort(sorted.begin(), sorted.end());
+        r.audioP99Ms = sorted[size_t(double(sorted.size() - 1) * 0.99)];
+        constexpr size_t kWindow = 200; // 2 s of 10 ms packets
+        uint64_t late = 0, n = 0;
+        double depthSum = 0;
+        std::vector<double> w;
+        for (size_t i = kWindow; i < ms.size(); ++i) {
+            w.assign(ms.begin() + std::ptrdiff_t(i - kWindow), ms.begin() + std::ptrdiff_t(i));
+            std::nth_element(w.begin(), w.begin() + std::ptrdiff_t(kWindow * 95 / 100), w.end());
+            const double depth = w[kWindow * 95 / 100] + 2.0;
+            depthSum += depth;
+            ++n;
+            if (ms[i] > depth) ++late;
+        }
+        if (n) {
+            r.audioDepthMs = depthSum / double(n);
+            r.audioLatePct = 100.0 * double(late) / double(n);
+        }
+    }
 
     void runPhase(const Phase& p)
     {
@@ -329,7 +375,7 @@ private:
         }
         const auto& r = e.ladder.rung();
         const double frameBytes = double(r.kbps) * 125.0 / e.fps;
-        size_t bytes = repeat ? 150 : size_t(frameBytes * scale);
+        size_t bytes = repeat ? 150 : size_t(frameBytes * scale * (stream == 0 ? cameraFill : 1.0));
         if (r.width != e.w || r.height != e.h) { // (re-)open at a new size: IDR
             e.w = r.width;
             e.h = r.height;
@@ -359,10 +405,11 @@ void reportSplit(const char* label, const SplitSim::Result& r)
 {
     qInfo("%s: camera while screen idle %.0f kbps / %.0f lines | switches camera %llu screen %llu, camera keyframes "
           "%llu, skipped %llu | screen wake frame mean %.1f max %.1f ms (lost %d), screen frames mean %.1f p95 %.1f ms "
-          "| queue max %.1f ms, loss %.2f%%",
+          "| queue max %.1f ms, loss %.2f%% | audio queue p99 %.1f ms, jitter buffer %.1f ms, late %.2f%%",
           label, r.idleCameraKbps, r.idleCameraHeight, (unsigned long long)r.cameraSwitches,
           (unsigned long long)r.screenSwitches, (unsigned long long)r.cameraKeyframes, (unsigned long long)r.skipped,
-          r.wakeMeanMs, r.wakeMaxMs, r.wakeLost, r.screenMeanMs, r.screenP95Ms, r.maxQueueMs, r.lossRate * 100);
+          r.wakeMeanMs, r.wakeMaxMs, r.wakeLost, r.screenMeanMs, r.screenP95Ms, r.maxQueueMs, r.lossRate * 100,
+          r.audioP99Ms, r.audioDepthMs, r.audioLatePct);
 }
 
 // A shared screen that mostly sits still: slide flips, some typing, a short
@@ -635,55 +682,75 @@ private slots:
         // Idle repeats only: lent after the quiet spell, not before.
         for (int i = 1; i <= 4; ++i) {
             a.onSent(St::Screen, 150, bps, t + i * 1'000'000);
-            QCOMPARE(a.share(St::Camera, t + i * 1'000'000 + 1), i < 3 ? 0.35 : 0.85);
+            QCOMPARE(a.share(St::Camera, t + i * 1'000'000 + 1), i < 3 ? 0.35 : 0.75);
+            QCOMPARE(a.lending(t + i * 1'000'000 + 1), i >= 3);
         }
         t += 4'000'000;
         QCOMPARE(a.share(St::Screen, t), 0.65); // the screen's own share never sags
+        // Lent: camera + the screen's reserve leave the headroom unlent.
+        QCOMPARE(a.share(St::Camera, t) + 0.15, 0.9);
         // A changed frame (a slide flip): given back at once.
         a.onSent(St::Screen, 20'000, bps, t);
         QCOMPARE(a.share(St::Camera, t), 0.35);
+        QVERIFY(!a.lending(t));
         QCOMPARE(a.share(St::Camera, t + 2'900'000), 0.35);
-        QCOMPARE(a.share(St::Camera, t + 3'000'000), 0.85);
+        QCOMPARE(a.share(St::Camera, t + 3'000'000), 0.75);
         t += 3'000'000;
         // Small changes the reserve carries (cursor blink): still lent.
         a.onSent(St::Screen, 600, bps, t);
-        QCOMPARE(a.share(St::Camera, t), 0.85);
+        QCOMPARE(a.share(St::Camera, t), 0.75);
         // Many small changes: their rate wakes the screen.
         for (int i = 1; i <= 30; ++i) a.onSent(St::Screen, 1500, bps, t + i * 33'000);
         QCOMPARE(a.share(St::Camera, t + 1'000'000), 0.35);
         // Screen stops: the camera alone again; restarting is busy again.
         a.setSending(true, false, t + 5'000'000);
         QCOMPARE(a.share(St::Camera, t + 5'000'000), 1.0);
+        QVERIFY(!a.lending(t + 5'000'000));
         a.setSending(true, true, t + 10'000'000);
         QCOMPARE(a.share(St::Camera, t + 10'000'000), 0.35);
     }
 
     // Camera + mostly idle screen share on a tight link: the fixed 65/35
     // split vs the allocator lending the idle screen's budget to the camera.
+    // Also with a camera that undershoots its rung (as VideoToolbox does on
+    // a still scene), where the controller stays app limited.
     void splitWhileScreenIdles()
     {
-        for (int64_t link : {3'000'000, 6'000'000}) {
-            const auto b = runSplit(link, shareScript(), false);
-            reportSplit(qPrintable(QStringLiteral("static split, %1 Mbps").arg(double(link) / 1e6)), b);
-            const auto a = runSplit(link, shareScript(), true);
-            reportSplit(qPrintable(QStringLiteral("allocator, %1 Mbps").arg(double(link) / 1e6)), a);
-            // More camera while the screen idles...
-            QVERIFY2(a.idleCameraKbps > 1.2 * b.idleCameraKbps, qPrintable(QString::number(a.idleCameraKbps)));
-            QVERIFY(a.idleCameraHeight >= b.idleCameraHeight - 10);
-            // ...without hurting the screen or the link when it wakes.
-            QCOMPARE(a.lossRate, 0.0);
-            QCOMPARE(a.wakeLost, 0);
-            QVERIFY2(a.wakeMaxMs < b.wakeMaxMs + 25, qPrintable(QString::number(a.wakeMaxMs)));
-            QVERIFY2(a.screenP95Ms < b.screenP95Ms * 1.2 + 2, qPrintable(QString::number(a.screenP95Ms)));
-            QVERIFY2(a.maxQueueMs < b.maxQueueMs + 15, qPrintable(QString::number(a.maxQueueMs)));
-            QVERIFY(a.skipped == 0);
-            // The price: about a keyframe each way per long idle spell (5 here).
-            QVERIFY2(a.cameraKeyframes <= b.cameraKeyframes + 10, qPrintable(QString::number(a.cameraKeyframes)));
-        }
+        for (double fill : {1.0, 0.6})
+            for (int64_t link : {3'000'000, 6'000'000}) {
+                const QString at = QStringLiteral(", %1 Mbps, camera fill %2").arg(double(link) / 1e6).arg(fill);
+                const auto b = runSplit(link, shareScript(), Split::Static, fill);
+                reportSplit(qPrintable(QStringLiteral("static split") + at), b);
+                const auto u = runSplit(link, shareScript(), Split::AllocatorUnpaced, fill);
+                reportSplit(qPrintable(QStringLiteral("allocator, unpaced") + at), u);
+                const auto a = runSplit(link, shareScript(), Split::Allocator, fill);
+                reportSplit(qPrintable(QStringLiteral("allocator") + at), a);
+                // More camera while the screen idles...
+                QVERIFY2(a.idleCameraKbps > 1.2 * b.idleCameraKbps, qPrintable(QString::number(a.idleCameraKbps)));
+                QVERIFY(a.idleCameraHeight >= b.idleCameraHeight - 10);
+                // ...without hurting the screen or the link when it wakes...
+                QCOMPARE(a.lossRate, 0.0);
+                QCOMPARE(a.wakeLost, 0);
+                QVERIFY2(a.wakeMaxMs < b.wakeMaxMs + 25, qPrintable(QString::number(a.wakeMaxMs)));
+                QVERIFY2(a.screenP95Ms < b.screenP95Ms * 1.2 + 2, qPrintable(QString::number(a.screenP95Ms)));
+                QVERIFY2(a.maxQueueMs < b.maxQueueMs + 15, qPrintable(QString::number(a.maxQueueMs)));
+                QVERIFY(a.skipped == 0);
+                // The price: about a keyframe each way per long idle spell (5 here).
+                QVERIFY2(a.cameraKeyframes <= b.cameraKeyframes + 10, qPrintable(QString::number(a.cameraKeyframes)));
+                // ...or audio: the lent camera's bigger bursts, unpaced, queue
+                // audio at the bottleneck (a deeper jitter buffer, late
+                // packets); paced, audio is no worse than with the static split.
+                if (fill == 1.0)
+                    QVERIFY2(u.audioDepthMs > b.audioDepthMs + 1.0 || u.audioLatePct > b.audioLatePct + 0.2,
+                             qPrintable(QString::number(u.audioDepthMs)));
+                QVERIFY2(a.audioDepthMs < b.audioDepthMs + 1.5, qPrintable(QString::number(a.audioDepthMs)));
+                QVERIFY2(a.audioP99Ms < b.audioP99Ms + 2.0, qPrintable(QString::number(a.audioP99Ms)));
+                QVERIFY2(a.audioLatePct < b.audioLatePct + 0.2, qPrintable(QString::number(a.audioLatePct)));
+            }
         // Typing alone keeps the screen busy: nothing is lent, same as before.
         using S = SplitSim::Screen;
         const std::vector<SplitSim::Phase> typing{{S::Typing, 60'000'000}};
-        const auto b = runSplit(3'000'000, typing, false), a = runSplit(3'000'000, typing, true);
+        const auto b = runSplit(3'000'000, typing, Split::Static), a = runSplit(3'000'000, typing, Split::Allocator);
         reportSplit("typing, static", b);
         reportSplit("typing, allocator", a);
         QCOMPARE(a.cameraSwitches, b.cameraSwitches);
@@ -692,15 +759,22 @@ private slots:
     }
 
 private:
-    static SplitSim::Result runSplit(int64_t linkBps, const std::vector<SplitSim::Phase>& script, bool allocator)
+    enum class Split { Static, Allocator, AllocatorUnpaced };
+    static SplitSim::Result runSplit(int64_t linkBps, const std::vector<SplitSim::Phase>& script, Split split,
+                                     double fill = 1.0)
     {
         using p2p::video::ShareAllocator;
         using St = ShareAllocator::Stream;
-        SplitSim s(linkBps);
+        SplitSim s(linkBps, fill);
         ShareAllocator alloc;
         alloc.setSending(true, true, s.sim.now);
-        if (allocator) {
-            s.share = [&](int stream, int64_t now) { return alloc.share(stream ? St::Screen : St::Camera, now); };
+        if (split != Split::Static) {
+            const bool pace = split == Split::Allocator;
+            s.share = [&, pace](int stream, int64_t now) {
+                // As VideoSendStream: the camera paces while it is lent.
+                if (stream == 0) s.sim.paceAlways = pace && alloc.lending(now);
+                return alloc.share(stream ? St::Screen : St::Camera, now);
+            };
             s.sent = [&](int stream, size_t bytes, double videoBps, int64_t now) {
                 alloc.onSent(stream ? St::Screen : St::Camera, bytes, videoBps, now);
             };

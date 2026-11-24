@@ -33,13 +33,19 @@ void ShareAllocator::onSent(Stream s, size_t bytes, double videoBps, int64_t now
 
 bool ShareAllocator::screenIdle(int64_t nowUs) const { return nowUs >= busyUntilUs_; }
 
+bool ShareAllocator::lending(int64_t nowUs) const
+{
+    std::lock_guard l(m_);
+    return camera_ && screen_ && screenIdle(nowUs);
+}
+
 double ShareAllocator::share(Stream s, int64_t nowUs)
 {
     std::lock_guard l(m_);
     if (!(camera_ && screen_)) return 1.0;
     const double screen = cfg_.screenShare;
     if (s == Stream::Screen) return screen;
-    return screenIdle(nowUs) ? 1.0 - cfg_.reserve : 1.0 - screen;
+    return screenIdle(nowUs) ? 1.0 - cfg_.reserve - cfg_.lendHeadroom : 1.0 - screen;
 }
 
 } // namespace p2p::video
