@@ -1,11 +1,14 @@
 #include "video/video_packetizer.h"
 #include "video/video_stream.h"
 #include "video/window_fec.h"
+#include "window_fec_reference.h"
 
 #include <QtTest>
 
+#include <ctime>
 #include <map>
 #include <random>
+#include <set>
 
 using namespace p2p::video;
 
@@ -29,6 +32,95 @@ uint64_t keyOf(const Packet& p)
 {
     auto h = FragmentHeader::read(p.data(), p.size());
     return uint64_t(h->frameId) << 16 | h->index;
+}
+
+// A call's worth of window-FEC traffic in arrival order: |frames| frames
+// at 60 fps (window 4), a 200-packet keyframe every 60 frames and 4-10
+// packets otherwise, auto-like rates (20% on keyframes, 13% otherwise).
+// Bursty loss (Gilbert-Elliott, ~|loss| on average, bursts of ~|burst|
+// packets) on data and parity; a lost data packet is resent (NACK) about
+// 3 frames' worth of packets later, and the resend can be lost too.
+struct Trace {
+    std::vector<std::pair<Packet, bool>> events; // packet, is parity
+    std::map<uint64_t, Packet> sent;
+    int lost = 0;
+};
+
+Trace makeTrace(int frames, double loss, double burst, uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    WindowFecEncoder enc(4);
+    Trace t;
+    std::uniform_real_distribution<double> u(0, 1);
+    const double pBadToGood = 1.0 / burst, pGoodToBad = loss * pBadToGood / (1 - loss);
+    bool bad = false;
+    auto dropped = [&] {
+        bad = bad ? u(rng) > pBadToGood : u(rng) < pGoodToBad;
+        return bad;
+    };
+    std::multimap<size_t, Packet> resends; // due at event count
+    size_t n = 0;
+    auto push = [&](Packet p, bool parity) {
+        ++n;
+        while (!resends.empty() && resends.begin()->first <= n) {
+            auto r = std::move(resends.begin()->second);
+            resends.erase(resends.begin());
+            if (!dropped()) t.events.emplace_back(std::move(r), false);
+        }
+        if (!dropped()) {
+            t.events.emplace_back(std::move(p), parity);
+            return;
+        }
+        if (parity) return;
+        ++t.lost;
+        p[16] |= FragmentHeader::kRetransmit;
+        resends.emplace(n + 20 + rng() % 40, std::move(p));
+    };
+    for (int f = 0; f < frames; ++f) {
+        const bool keyframe = f % 60 == 0;
+        for (auto& p : frame(uint32_t(f), keyframe ? 200 * 1300 : 4000 + rng() % 8000, rng, 4)) {
+            enc.add(uint32_t(f), p.data(), p.size());
+            t.sent[keyOf(p)] = p;
+            push(std::move(p), false);
+        }
+        for (auto& q : enc.endFrame(uint32_t(f), keyframe ? 0.2 : 0.13, kMax)) push(std::move(q), true);
+    }
+    return t;
+}
+
+// Feeds |t| to |dec|: keys rebuilt (checked exact against what was sent),
+// total and worst single-call time.
+struct Replay {
+    std::set<uint64_t> rebuilt;
+    double totalMs = 0, worstMs = 0;
+};
+
+// CPU time of this thread: what the receive thread spends, not what other
+// processes on the machine take from it.
+double threadCpuMs()
+{
+    timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return double(ts.tv_sec) * 1e3 + double(ts.tv_nsec) / 1e6;
+}
+
+template <typename Decoder> Replay replay(const Trace& t)
+{
+    Decoder dec;
+    Replay r;
+    for (const auto& [p, parity] : t.events) {
+        const double t0 = threadCpuMs();
+        auto out = parity ? dec.onParity(p.data(), p.size()) : dec.onData(p.data(), p.size());
+        const double ms = threadCpuMs() - t0;
+        r.totalMs += ms;
+        r.worstMs = std::max(r.worstMs, ms);
+        for (const auto& x : out) {
+            const uint64_t k = keyOf(x);
+            if (t.sent.at(k) != x) QTest::qFail("rebuilt packet differs", __FILE__, __LINE__);
+            if (!r.rebuilt.insert(k).second) QTest::qFail("rebuilt twice", __FILE__, __LINE__);
+        }
+    }
+    return r;
 }
 } // namespace
 
@@ -188,6 +280,59 @@ private slots:
         QVERIFY(!perFrameFecFits(3 * chunk, mp, 0.07, 0.30));
         QVERIFY(perFrameFecFits(32 * chunk, mp, 0.07, 0.1));        // big frame: 3/32
         QVERIFY(!perFrameFecFits(32 * chunk, mp, 0.07, 0.05));
+    }
+
+
+    void sameRepairsAsDenseSolver()
+    {
+        // The incremental solver rebuilds (at least) every packet the dense
+        // reference does, on random and burst loss with resends.
+        for (uint32_t seed = 1; seed <= 4; ++seed)
+            for (auto [loss, burst] : {std::pair{0.05, 2.0}, {0.1, 8.0}, {0.25, 30.0}}) {
+                const Trace t = makeTrace(130, loss, burst, seed);
+                const auto ref = replay<reference::ReferenceWindowFecDecoder>(t);
+                const auto inc = replay<WindowFecDecoder>(t);
+                QVERIFY2(std::includes(inc.rebuilt.begin(), inc.rebuilt.end(), ref.rebuilt.begin(), ref.rebuilt.end()),
+                         qPrintable(QString("seed %1 loss %2: %3 vs %4").arg(seed).arg(loss).arg(inc.rebuilt.size()).arg(ref.rebuilt.size())));
+                if (inc.rebuilt.size() != ref.rebuilt.size())
+                    qInfo("seed %u loss %.2f: %zu rebuilt vs %zu", seed, loss, inc.rebuilt.size(), ref.rebuilt.size());
+            }
+    }
+
+    void keyframeWindowCost_data()
+    {
+        QTest::addColumn<double>("loss");
+        QTest::addColumn<double>("burst");
+        QTest::newRow("15% loss, bursts of 20") << 0.15 << 20.0;
+        QTest::newRow("30% loss, bursts of 40") << 0.30 << 40.0;
+    }
+
+    void keyframeWindowCost()
+    {
+        // 200-packet keyframes under bursty loss, NACK resends trickling
+        // in: decoder CPU per packet (on the receive thread), dense vs
+        // incremental, same packets in. The incremental decoder skips the
+        // symbol work for parity that brings nothing new and does a few
+        // row operations per packet instead of a fresh elimination.
+        QFETCH(double, loss);
+        QFETCH(double, burst);
+        double refTotal = 0, incTotal = 0, refWorst = 0, incWorst = 0;
+        size_t packets = 0;
+        for (uint32_t seed = 1; seed <= 2; ++seed) {
+            const Trace t = makeTrace(240, loss, burst, seed);
+            const auto ref = replay<reference::ReferenceWindowFecDecoder>(t);
+            const auto inc = replay<WindowFecDecoder>(t);
+            QVERIFY(inc.rebuilt.size() >= ref.rebuilt.size());
+            refTotal += ref.totalMs;
+            incTotal += inc.totalMs;
+            refWorst = std::max(refWorst, ref.worstMs);
+            incWorst = std::max(incWorst, inc.worstMs);
+            packets += t.events.size();
+        }
+        qInfo("dense: %.2f us/packet, worst call %.2f ms; incremental: %.2f us/packet, worst call %.2f ms (%zu packets)",
+              refTotal * 1000 / double(packets), refWorst, incTotal * 1000 / double(packets), incWorst, packets);
+        QVERIFY2(incTotal < 0.7 * refTotal, qPrintable(QString("%1 vs %2 ms").arg(incTotal).arg(refTotal)));
+        QVERIFY2(incWorst < 0.7 * refWorst, qPrintable(QString("worst %1 vs %2 ms").arg(incWorst).arg(refWorst)));
     }
 
     void zeroRateSendsNothing()

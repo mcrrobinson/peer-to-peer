@@ -67,17 +67,26 @@ public:
     int64_t spanUs() const { return spanUs_; }
 
 private:
-    struct Eq {
-        uint32_t newest = 0;
-        std::map<uint64_t, uint8_t> unknown; // packet key -> coefficient
-        std::vector<uint8_t> rhs;            // parity minus the known packets
+    // The pending parity equations, kept in reduced row echelon form over
+    // the packets still missing: each row has a pivot packet (coefficient
+    // 1) that no other row mentions. A new equation or packet costs a few
+    // row operations instead of a fresh elimination, and a row left with
+    // only its pivot is that packet (a packet is determined by the
+    // equations exactly when such a row exists).
+    struct Row {
+        uint32_t newest = 0;                          // newest frame of the parity combined in it
+        uint64_t pivot = 0;
+        std::vector<std::pair<uint64_t, uint8_t>> coef; // packet key -> coefficient, sorted, non-zero
+        std::vector<uint8_t> rhs;                     // the combined parity minus the known packets
     };
     void learn(uint64_t key, std::vector<uint8_t> symbol, std::vector<std::vector<uint8_t>>& out);
-    void solve(std::vector<std::vector<uint8_t>>& out);
+    void pivotOn(size_t row, std::vector<std::vector<uint8_t>>& out);
+    void takeSolved(std::vector<std::vector<uint8_t>>& out);
+    void advance(uint32_t newest);
     void prune(uint32_t newest);
 
     std::map<uint64_t, std::vector<uint8_t>> known_; // key -> symbol, recent frames
-    std::vector<Eq> eqs_;
+    std::vector<Row> rows_;
     bool haveNewest_ = false;
     uint32_t newest_ = 0;
     uint64_t recovered_ = 0;

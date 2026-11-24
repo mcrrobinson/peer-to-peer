@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 namespace p2p::video {
 
@@ -131,30 +132,129 @@ std::vector<std::vector<uint8_t>> WindowFecEncoder::endFrame(uint32_t frameId, d
 
 // ------------------------------------------------------------ decoder
 
-void WindowFecDecoder::prune(uint32_t newest)
+namespace {
+using Coefs = std::vector<std::pair<uint64_t, uint8_t>>;
+
+Coefs::iterator findCoef(Coefs& c, uint64_t k)
+{
+    return std::lower_bound(c.begin(), c.end(), k, [](const auto& e, uint64_t v) { return e.first < v; });
+}
+
+uint8_t coefOf(Coefs& c, uint64_t k)
+{
+    auto it = findCoef(c, k);
+    return it != c.end() && it->first == k ? it->second : 0;
+}
+
+// dst += f * src
+void axpy(Coefs& dst, const Coefs& src, uint8_t f)
+{
+    Coefs sum;
+    sum.reserve(dst.size() + src.size());
+    auto a = dst.cbegin();
+    auto b = src.cbegin();
+    while (a != dst.cend() || b != src.cend()) {
+        if (b == src.cend() || (a != dst.cend() && a->first < b->first)) {
+            sum.push_back(*a++);
+        } else if (a == dst.cend() || b->first < a->first) {
+            sum.emplace_back(b->first, gfMul(f, b->second));
+            ++b;
+        } else {
+            if (const uint8_t x = a->second ^ gfMul(f, b->second)) sum.emplace_back(a->first, x);
+            ++a;
+            ++b;
+        }
+    }
+    dst.swap(sum);
+}
+} // namespace
+
+// Rows of parity too old to matter.
+void WindowFecDecoder::advance(uint32_t newest)
 {
     if (!haveNewest_ || int32_t(newest - newest_) > 0) {
         newest_ = newest;
         haveNewest_ = true;
     }
+    // Dropping a row leaves the rest reduced: its pivot is in no other row.
+    rows_.erase(std::remove_if(rows_.begin(), rows_.end(),
+                               [&](const Row& r) { return int32_t(newest_ - r.newest) > kKeepEqFrames; }),
+                rows_.end());
+}
+
+void WindowFecDecoder::prune(uint32_t newest)
+{
+    advance(newest);
     for (auto it = known_.begin(); it != known_.end();)
         it = int32_t(newest_ - keyFrame(it->first)) > kKeepPacketsFrames ? known_.erase(it) : std::next(it);
-    eqs_.erase(std::remove_if(eqs_.begin(), eqs_.end(),
-                              [&](const Eq& e) { return e.unknown.empty() || int32_t(newest_ - e.newest) > kKeepEqFrames; }),
-               eqs_.end());
+}
+
+// Makes row |i| (reduced against every other pivot, not empty) a pivot
+// row: scaled to 1 on its first packet, which is then cleared from the
+// other rows.
+void WindowFecDecoder::pivotOn(size_t i, std::vector<std::vector<uint8_t>>& out)
+{
+    Row& r = rows_[i];
+    r.pivot = r.coef.front().first;
+    if (const uint8_t c = r.coef.front().second; c != 1) {
+        const uint8_t inv = gfInv(c);
+        for (auto& [k, x] : r.coef) x = gfMul(x, inv);
+        std::vector<uint8_t> scaled(r.rhs.size(), 0);
+        gfMulAdd(scaled.data(), r.rhs.data(), inv, r.rhs.size());
+        r.rhs.swap(scaled);
+    }
+    for (size_t j = 0; j < rows_.size(); ++j) {
+        Row& q = rows_[j];
+        if (j == i) continue;
+        if (const uint8_t f = coefOf(q.coef, r.pivot)) {
+            axpy(q.coef, r.coef, f);
+            addScaled(q.rhs, r.rhs, f);
+            if (int32_t(r.newest - q.newest) > 0) q.newest = r.newest;
+        }
+    }
+    takeSolved(out);
+}
+
+// Rows down to their pivot are rebuilt packets.
+void WindowFecDecoder::takeSolved(std::vector<std::vector<uint8_t>>& out)
+{
+    for (size_t i = 0; i < rows_.size();) {
+        if (rows_[i].coef.size() != 1) {
+            ++i;
+            continue;
+        }
+        std::vector<uint8_t> sym = std::move(rows_[i].rhs);
+        const uint64_t k = rows_[i].pivot;
+        rows_.erase(rows_.begin() + std::ptrdiff_t(i));
+        if (sym.size() < kLenPrefix) continue;
+        const size_t plen = getU16(sym.data());
+        if (plen == 0 || kLenPrefix + plen > sym.size()) continue; // not a packet: give up on it
+        sym.resize(kLenPrefix + plen);
+        out.emplace_back(sym.begin() + kLenPrefix, sym.end());
+        ++recovered_;
+        known_.emplace(k, std::move(sym)); // a pivot: in no other row
+    }
 }
 
 void WindowFecDecoder::learn(uint64_t k, std::vector<uint8_t> sym, std::vector<std::vector<uint8_t>>& out)
 {
-    (void)out;
     auto [it, fresh] = known_.emplace(k, std::move(sym));
     if (!fresh) return;
-    for (Eq& e : eqs_) {
-        auto u = e.unknown.find(k);
-        if (u == e.unknown.end()) continue;
-        addScaled(e.rhs, it->second, u->second);
-        e.unknown.erase(u);
+    std::optional<size_t> lostPivot;
+    for (size_t j = 0; j < rows_.size(); ++j) {
+        Row& r = rows_[j];
+        auto c = findCoef(r.coef, k);
+        if (c == r.coef.end() || c->first != k) continue;
+        addScaled(r.rhs, it->second, c->second);
+        r.coef.erase(c);
+        if (r.pivot == k) lostPivot = j; // then in no other row
     }
+    if (lostPivot) {
+        // What is left of that row is non-pivot packets: pick a new pivot.
+        if (!rows_[*lostPivot].coef.empty()) return pivotOn(*lostPivot, out);
+        rows_.erase(rows_.begin() + std::ptrdiff_t(*lostPivot));
+    }
+    takeSolved(out);
 }
 
 std::vector<std::vector<uint8_t>> WindowFecDecoder::onData(const uint8_t* payload, size_t len)
@@ -165,12 +265,7 @@ std::vector<std::vector<uint8_t>> WindowFecDecoder::onData(const uint8_t* payloa
     // Exactly as first sent (a resend sets kRetransmit).
     std::vector<uint8_t> sym = symbol(payload, len);
     sym[kLenPrefix + 16] &= uint8_t(~FragmentHeader::kRetransmit);
-    const uint64_t k = key(h->frameId, h->index);
-    if (known_.count(k)) return out;
-    bool touches = false;
-    for (const Eq& e : eqs_) touches |= e.unknown.count(k) != 0;
-    learn(k, std::move(sym), out);
-    if (touches) solve(out);
+    learn(key(h->frameId, h->index), std::move(sym), out);
     prune(h->frameId);
     return out;
 }
@@ -192,9 +287,9 @@ std::vector<std::vector<uint8_t>> WindowFecDecoder::onParity(const uint8_t* payl
     if (symLen < kLenPrefix || len < off + symLen) return out;
 
     spanUs_ = int64_t(h->encodeDelay10Us) * 10;
-    Eq e;
+    Row e;
     e.newest = h->frameId;
-    e.rhs.assign(payload + off, payload + off + symLen);
+    std::vector<std::pair<const std::vector<uint8_t>*, uint8_t>> knownIn;
     for (size_t f = 0; f < nf; ++f) {
         const uint32_t frame = h->frameId - uint32_t(nf - 1 - f);
         for (uint16_t i = 0; i < counts[f]; ++i) {
@@ -202,78 +297,41 @@ std::vector<std::vector<uint8_t>> WindowFecDecoder::onParity(const uint8_t* payl
             const uint8_t c = coefficient(seed, frame, i);
             if (auto it = known_.find(k); it != known_.end()) {
                 if (it->second.size() > symLen) return out; // inconsistent with what we have
-                addScaled(e.rhs, it->second, c);
+                knownIn.emplace_back(&it->second, c);
             } else {
-                e.unknown.emplace(k, c);
+                e.coef.emplace_back(k, c);
             }
         }
     }
+    if (e.coef.empty()) {
+        prune(h->frameId);
+        return out;
+    }
+    advance(h->frameId);
+    std::sort(e.coef.begin(), e.coef.end()); // distinct keys
+    // Reduced against the pivots on the coefficients first: the symbol
+    // work (a pass over every packet covered) only for a new pivot.
+    std::vector<std::pair<size_t, uint8_t>> steps;
+    for (size_t j = 0; j < rows_.size(); ++j)
+        if (const uint8_t f = coefOf(e.coef, rows_[j].pivot)) {
+            axpy(e.coef, rows_[j].coef, f); // brings in no other pivot
+            steps.emplace_back(j, f);
+        }
+    if (e.coef.empty()) {
+        // A combination of the rows we have: keep what it says as long as
+        // it would have been kept, in the rows it is made of.
+        for (const auto& [j, f] : steps)
+            if (int32_t(e.newest - rows_[j].newest) > 0) rows_[j].newest = e.newest;
+        prune(h->frameId);
+        return out;
+    }
+    e.rhs.assign(payload + off, payload + off + symLen);
+    for (const auto& [sym, c] : knownIn) gfMulAdd(e.rhs.data(), sym->data(), c, sym->size());
+    for (const auto& [j, f] : steps) addScaled(e.rhs, rows_[j].rhs, f);
     prune(h->frameId);
-    if (e.unknown.empty()) return out;
-    eqs_.push_back(std::move(e));
-    solve(out);
+    rows_.push_back(std::move(e));
+    pivotOn(rows_.size() - 1, out);
     return out;
-}
-
-// Gaussian elimination on the coefficients only, tracking which equations
-// each row combines; the (long) symbols are combined just for the rows that
-// end up solving a packet.
-void WindowFecDecoder::solve(std::vector<std::vector<uint8_t>>& out)
-{
-    for (;;) {
-        std::vector<uint64_t> cols;
-        for (const Eq& e : eqs_)
-            for (const auto& [k, c] : e.unknown) cols.push_back(k);
-        std::sort(cols.begin(), cols.end());
-        cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
-        const size_t rows = eqs_.size(), nc = cols.size();
-        if (nc == 0 || rows == 0) return;
-
-        std::vector<std::vector<uint8_t>> a(rows, std::vector<uint8_t>(nc, 0)), comb(rows, std::vector<uint8_t>(rows, 0));
-        for (size_t r = 0; r < rows; ++r) {
-            for (const auto& [k, c] : eqs_[r].unknown)
-                a[r][size_t(std::lower_bound(cols.begin(), cols.end(), k) - cols.begin())] = c;
-            comb[r][r] = 1;
-        }
-        size_t rank = 0;
-        std::vector<size_t> pivotCol;
-        for (size_t c = 0; c < nc && rank < rows; ++c) {
-            size_t p = rank;
-            while (p < rows && a[p][c] == 0) ++p;
-            if (p == rows) continue;
-            std::swap(a[p], a[rank]);
-            std::swap(comb[p], comb[rank]);
-            const uint8_t inv = gfInv(a[rank][c]);
-            for (auto& x : a[rank]) x = gfMul(x, inv);
-            for (auto& x : comb[rank]) x = gfMul(x, inv);
-            for (size_t r = 0; r < rows; ++r) {
-                if (r == rank || a[r][c] == 0) continue;
-                const uint8_t f = a[r][c];
-                for (size_t j = 0; j < nc; ++j) a[r][j] ^= gfMul(f, a[rank][j]);
-                for (size_t j = 0; j < rows; ++j) comb[r][j] ^= gfMul(f, comb[rank][j]);
-            }
-            pivotCol.push_back(c);
-            ++rank;
-        }
-        bool progress = false;
-        for (size_t r = 0; r < rank; ++r) {
-            const size_t nz = size_t(std::count_if(a[r].begin(), a[r].end(), [](uint8_t x) { return x != 0; }));
-            if (nz != 1) continue;
-            std::vector<uint8_t> sym;
-            for (size_t j = 0; j < rows; ++j)
-                if (comb[r][j]) addScaled(sym, eqs_[j].rhs, comb[r][j]);
-            if (sym.size() < kLenPrefix) continue;
-            const size_t plen = getU16(sym.data());
-            if (plen == 0 || kLenPrefix + plen > sym.size()) continue; // not a packet: give up on it
-            sym.resize(kLenPrefix + plen);
-            out.emplace_back(sym.begin() + kLenPrefix, sym.end());
-            ++recovered_;
-            learn(cols[pivotCol[r]], std::move(sym), out);
-            progress = true;
-        }
-        eqs_.erase(std::remove_if(eqs_.begin(), eqs_.end(), [](const Eq& e) { return e.unknown.empty(); }), eqs_.end());
-        if (!progress) return;
-    }
 }
 
 } // namespace p2p::video
