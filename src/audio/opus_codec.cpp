@@ -48,6 +48,11 @@ int dredRevision()
     return rev;
 }
 
+int packetSamples(const uint8_t* data, int len, int sampleRate)
+{
+    return opus_packet_get_nb_samples(data, len, sampleRate);
+}
+
 OpusEncoderWrapper::~OpusEncoderWrapper()
 {
     if (enc_) opus_encoder_destroy(enc_);
@@ -136,12 +141,12 @@ int OpusDecoderWrapper::plc(int16_t* pcm, int frameSamples)
     return opus_decode(dec_, nullptr, 0, pcm, frameSamples, 0);
 }
 
-int OpusDecoderWrapper::conceal(const uint8_t* next, int nextLen, int distance, int16_t* pcm, int frameSamples,
-                                Method* used)
+int OpusDecoderWrapper::conceal(const uint8_t* next, int nextLen, int distanceSamples, int16_t* pcm,
+                                int frameSamples, Method* used)
 {
-    if (next && nextLen > 0 && distance > 0) {
+    if (next && nextLen > 0 && distanceSamples > 0) {
         if (dredDec_ && dred_) {
-            const int offset = distance * frameSamples; // start of the lost frame, before |next|
+            const int offset = distanceSamples; // start of the lost audio, before |next|
             int dredEnd = 0;
             const int avail = opus_dred_parse(dredDec_, dred_, next, nextLen, offset, sampleRate_, &dredEnd, 0);
             if (avail > 0 && offset <= avail) {
@@ -152,8 +157,9 @@ int OpusDecoderWrapper::conceal(const uint8_t* next, int nextLen, int distance, 
                 }
             }
         }
-        if (distance == 1) {
-            // LBRR copy of the previous frame inside |next| (PLC if absent).
+        if (distanceSamples == frameSamples) {
+            // LBRR copy of the previous frame inside |next| (PLC if absent,
+            // or if that frame had another size).
             const int n = opus_decode(dec_, next, nextLen, pcm, frameSamples, 1);
             if (n > 0) {
                 *used = Method::Fec;

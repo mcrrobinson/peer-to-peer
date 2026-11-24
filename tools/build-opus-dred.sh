@@ -8,7 +8,8 @@
 # release includes them.
 #
 # Not enabled: --enable-osce (LACE/NoLACE/BWE only act on 20 ms SILK-wideband
-# frames; this app sends 10 ms hybrid fullband) and --enable-qext (unused, and
+# frames; this app sends 10 ms hybrid fullband, 20 ms only at <= 24 kbps on tight links;
+# worth an A/B there before enabling) and --enable-qext (unused, and
 # extra packet-parsing code facing the peer).
 set -euo pipefail
 VER=1.6.1

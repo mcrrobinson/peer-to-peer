@@ -27,13 +27,25 @@ namespace p2p::audio {
 // Everything audio-side runs on the device callback thread; the transport
 // receive thread only inserts into the jitter buffer.
 //
-// Audio payload (inside the encrypted transport packet):
-//   u32 seq | u32 timestamp (samples) | u64 capture time (sender us) | opus
+// Audio payload (inside the encrypted transport packet), 6 bytes + Opus:
+//   u16 seq (10 ms slots, wraps; extended by serial arithmetic) |
+//   u32 capture time (sender clock, 10 us units, wraps after ~11.9 h;
+//       extended against the receiver's clock + clock offset) | opus
+// The timestamp is seq * 480 samples; a 20 ms frame advances seq by 2 and
+// its duration comes from the Opus TOC.
 class AudioPipeline {
 public:
     enum class Source { Mic, Tone, Silence, Echo };
     static constexpr int kSampleRate = 48000;
-    static constexpr int kFrameSamples = 480; // 10 ms
+    static constexpr int kFrameSamples = 480; // 10 ms: one sequence slot, the APM's frame
+    static constexpr int kMaxFrameSamples = 2 * kFrameSamples; // 20 ms frames at low bitrates
+    static constexpr size_t kHeaderBytes = 6;
+
+    // Header (de)serialisation, exposed for tests.
+    static void writeHeader(uint8_t* p, uint32_t seq, int64_t captureUs);
+    // Extends the wrapped fields: |lastSeq| is the newest extended seq seen
+    // (0 = none yet), |refUs| the expected sender clock now.
+    static void readHeader(const uint8_t* p, uint32_t lastSeq, int64_t refUs, uint32_t* seq, int64_t* captureUs);
     static constexpr int kToneHz = 500;       // 5 whole cycles per 10 ms frame
 
     struct Config {
@@ -69,6 +81,7 @@ public:
         double driftPpm = 0;          // current playout rate correction
         bool processingActive = false, dred = false, lbrr = false;
         int bitrateKbps = 0;          // current Opus target
+        int frameMs = 10;             // current Opus frame duration
         uint64_t bitrateChanges = 0;
         bool echoCancel = false, noiseSuppress = false, autoGain = false;
         QString device;
@@ -119,16 +132,20 @@ private:
     // audio-thread state
     DriftResampler playout_;          // decoded audio, drift-compensated on the way out
     double smoothedBufferedSamples_ = 0;
-    int16_t capFrame_[kFrameSamples]{};
+    int16_t capFrame_[kMaxFrameSamples]{};
     int16_t renderFrame_[kFrameSamples]{}; // played-out audio, collected for the echo canceller
     int renderCount_ = 0;
     std::unique_ptr<AudioRateController> rate_;
     std::atomic<int64_t> reservedBps_{0};
     std::atomic<int> bitrate_{0};
+    std::atomic<int> frameSamples_{kFrameSamples}; // encoder frame size (audio thread writes)
+    int rateCheckSlots_ = 0;
     std::atomic<uint64_t> bitrateChanges_{0};
     int capCount_ = 0;
     int64_t capStartUs_ = 0;
-    uint32_t seq_ = 0, ts_ = 0;
+    uint32_t seq_ = 0;
+    uint32_t rxLastSeq_ = 0;          // newest extended receive seq (under jbMutex_)
+    int rxFrameSamples_ = kFrameSamples; // size of the newest received frame (under jbMutex_)
     int tonePhase_ = 0;
     double sumSq_ = 0, toneSumSq_ = 0;
     int analysedSamples_ = 0;

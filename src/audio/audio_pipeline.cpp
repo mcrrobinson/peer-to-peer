@@ -15,16 +15,32 @@ Q_LOGGING_CATEGORY(lcAudio, "p2p.audio")
 namespace p2p::audio {
 
 namespace {
-constexpr size_t kAudioHeader = 16;
+constexpr size_t kAudioHeader = AudioPipeline::kHeaderBytes;
+constexpr int64_t kCaptureTickUs = 10;
 constexpr size_t kLatencyWindow = 300;
 constexpr size_t kIpUdpOverhead = 28;  // IPv4 + UDP, as the congestion controller counts it
 constexpr int kRateCheckFrames = 10;   // adapt the bitrate every 100 ms
 
 void putU32(uint8_t* p, uint32_t v) { p[0] = uint8_t(v >> 24); p[1] = uint8_t(v >> 16); p[2] = uint8_t(v >> 8); p[3] = uint8_t(v); }
 uint32_t getU32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
-void putU64(uint8_t* p, uint64_t v) { putU32(p, uint32_t(v >> 32)); putU32(p + 4, uint32_t(v)); }
-uint64_t getU64(const uint8_t* p) { return uint64_t(getU32(p)) << 32 | getU32(p + 4); }
 } // namespace
+
+void AudioPipeline::writeHeader(uint8_t* p, uint32_t seq, int64_t captureUs)
+{
+    p[0] = uint8_t(seq >> 8);
+    p[1] = uint8_t(seq);
+    putU32(p + 2, uint32_t(uint64_t(captureUs / kCaptureTickUs)));
+}
+
+void AudioPipeline::readHeader(const uint8_t* p, uint32_t lastSeq, int64_t refUs, uint32_t* seq, int64_t* captureUs)
+{
+    const uint16_t s16 = uint16_t(p[0] << 8 | p[1]);
+    // The first packet lands one wrap up, so a reordered earlier one can't go below zero.
+    *seq = lastSeq == 0 ? 0x10000u + s16 : lastSeq + uint32_t(int32_t(int16_t(uint16_t(s16 - uint16_t(lastSeq)))));
+    const int64_t refTicks = refUs / kCaptureTickUs;
+    const int32_t diff = int32_t(getU32(p + 2) - uint32_t(uint64_t(refTicks)));
+    *captureUs = (refTicks + diff) * kCaptureTickUs;
+}
 
 AudioPipeline::AudioPipeline(Config cfg, net::MediaTransport& transport)
     : cfg_(std::move(cfg)), transport_(transport)
@@ -55,7 +71,7 @@ bool AudioPipeline::start(QString* error)
         rc.maxBps = cfg_.opus.bitrate;
         rc.minBps = cfg_.minBitrate;
         rc.overheadBps = int64_t(kAudioHeader + net::wire::kHeaderSize + net::wire::kTagSize + kIpUdpOverhead) * 8 *
-                         (kSampleRate / kFrameSamples);
+                         (kSampleRate / kFrameSamples); // at 10 ms frames; the controller halves it for 20 ms
         rate_ = std::make_unique<AudioRateController>(rc);
     }
 
@@ -86,13 +102,19 @@ void AudioPipeline::stop()
 void AudioPipeline::onPacket(const uint8_t* data, size_t len, int64_t arrivalUs)
 {
     if (len <= kAudioHeader) return;
+    const int samples = packetSamples(data + kAudioHeader, int(len - kAudioHeader), kSampleRate);
+    if (samples <= 0 || samples % kFrameSamples != 0 || samples > kMaxFrameSamples) return;
     EncodedFrame f;
-    f.seq = getU32(data);
-    f.timestamp = getU32(data + 4);
-    f.captureUs = int64_t(getU64(data + 8));
+    f.slotCount = samples / kFrameSamples;
     f.arrivalUs = arrivalUs;
     f.data.assign(data + kAudioHeader, data + len);
     std::lock_guard lock(jbMutex_);
+    readHeader(data, rxLastSeq_, arrivalUs + clockOffsetUs_.load(std::memory_order_relaxed), &f.seq, &f.captureUs);
+    if (rxLastSeq_ == 0 || int32_t(f.seq - rxLastSeq_) > 0) {
+        rxLastSeq_ = f.seq;
+        rxFrameSamples_ = samples;
+    }
+    f.timestamp = f.seq * uint32_t(kFrameSamples);
     jb_.insert(std::move(f));
 }
 
@@ -145,7 +167,9 @@ void AudioPipeline::process(const int16_t* in, int16_t* out, int frames)
         if (capCount_ == 0)
             capStartUs_ = now - int64_t(frames - i) * 1'000'000 / kSampleRate;
         capFrame_[capCount_++] = s;
-        if (capCount_ == kFrameSamples) {
+        // The APM works on 10 ms; a 20 ms frame is two of them.
+        if (capCount_ % kFrameSamples == 0 && apm_.active()) apm_.processCapture(capFrame_ + capCount_ - kFrameSamples);
+        if (capCount_ == frameSamples_.load(std::memory_order_relaxed)) {
             encodeAndSend();
             capCount_ = 0;
         }
@@ -162,6 +186,7 @@ void AudioPipeline::decodeOne(int64_t nowUs)
 
     int16_t pcm[5760]; // up to 120 ms
     int n = 0;
+    const int slotSamples = r.slotCount * kFrameSamples;
     switch (r.action) {
     case JitterBuffer::Action::Silence:
         std::memset(pcm, 0, sizeof(int16_t) * kFrameSamples);
@@ -169,7 +194,7 @@ void AudioPipeline::decodeOne(int64_t nowUs)
         break;
     case JitterBuffer::Action::Decode: {
         n = dec_.decode(r.frame.data.data(), int(r.frame.data.size()), pcm, 5760);
-        if (n <= 0) n = dec_.plc(pcm, kFrameSamples);
+        if (n <= 0) n = dec_.plc(pcm, slotSamples);
         const int64_t playAt = nowUs + int64_t(playout_.buffered()) * 1'000'000 / kSampleRate;
         const double latMs = double(playAt - (r.frame.captureUs - clockOffsetUs_.load())) / 1000.0;
         std::lock_guard lock(statsMutex_);
@@ -179,7 +204,8 @@ void AudioPipeline::decodeOne(int64_t nowUs)
     }
     case JitterBuffer::Action::Conceal: {
         OpusDecoderWrapper::Method m{};
-        n = dec_.conceal(r.frame.data.data(), int(r.frame.data.size()), r.distance, pcm, kFrameSamples, &m);
+        n = dec_.conceal(r.frame.data.data(), int(r.frame.data.size()), r.distance * kFrameSamples, pcm,
+                         slotSamples, &m);
         (m == OpusDecoderWrapper::Method::Dred ? concealDred_ : m == OpusDecoderWrapper::Method::Fec ? concealFec_
                                                                                                         : concealPlc_)
             .fetch_add(1, std::memory_order_relaxed);
@@ -205,15 +231,17 @@ double AudioPipeline::playoutRatio()
     // backlog) tracks the jitter-buffer target. A proportional controller on
     // a ~200 ms smoothed level absorbs sound-card clock drift (hundreds of
     // ppm) and drains bursts without audible frame drops. Clamped to +-2 %.
-    int level = 0, target = 1;
+    int level = 0, target = 1, packetSamples = kFrameSamples;
     {
         std::lock_guard lock(jbMutex_);
         level = jb_.levelFrames();
         target = jb_.targetFrames();
+        packetSamples = rxFrameSamples_;
     }
     const double buffered = double(level) * kFrameSamples + playout_.buffered();
     smoothedBufferedSamples_ += 0.05 * (buffered - smoothedBufferedSamples_);
-    const double desired = double(target) * kFrameSamples + kFrameSamples / 2.0;
+    // The level saws by a whole frame per arrival, so aim half a frame above target.
+    const double desired = double(target) * kFrameSamples + packetSamples / 2.0;
     const double ratio = std::clamp(1.0 + 0.5 * (smoothedBufferedSamples_ - desired) / kSampleRate, 0.98, 1.02);
     ratio_.store(ratio, std::memory_order_relaxed);
     return ratio;
@@ -221,17 +249,19 @@ double AudioPipeline::playoutRatio()
 
 void AudioPipeline::encodeAndSend()
 {
-    if (apm_.active()) apm_.processCapture(capFrame_);
-    if (muted_.load(std::memory_order_relaxed)) std::memset(capFrame_, 0, sizeof(capFrame_));
+    const int frameSamples = frameSamples_.load(std::memory_order_relaxed);
+    if (muted_.load(std::memory_order_relaxed)) std::memset(capFrame_, 0, sizeof(int16_t) * size_t(frameSamples));
 
     uint8_t pkt[net::wire::kMaxPayload];
-    putU32(pkt, seq_);
-    putU32(pkt + 4, ts_);
-    putU64(pkt + 8, uint64_t(capStartUs_));
-    if (rate_ && seq_ % kRateCheckFrames == 0) adaptBitrate(capStartUs_);
-    const int n = enc_.encode(capFrame_, kFrameSamples, pkt + kAudioHeader, int(sizeof(pkt) - kAudioHeader));
-    ++seq_;
-    ts_ += kFrameSamples;
+    writeHeader(pkt, seq_, capStartUs_);
+    const int n = enc_.encode(capFrame_, frameSamples, pkt + kAudioHeader, int(sizeof(pkt) - kAudioHeader));
+    seq_ += uint32_t(frameSamples / kFrameSamples);
+    // A new frame size applies from the next frame on.
+    rateCheckSlots_ += frameSamples / kFrameSamples;
+    if (rate_ && rateCheckSlots_ >= kRateCheckFrames) {
+        rateCheckSlots_ = 0;
+        adaptBitrate(capStartUs_);
+    }
     if (n <= 0) return;
     if (transport_.send(net::wire::kMedia, net::wire::kAudio, pkt, kAudioHeader + size_t(n))) {
         framesSent_.fetch_add(1, std::memory_order_relaxed);
@@ -244,11 +274,13 @@ void AudioPipeline::adaptBitrate(int64_t nowUs)
     if (!transport_.congestionControlEnabled()) return;
     if (!rate_->update(transport_.targetBps(), reservedBps_.load(std::memory_order_relaxed), nowUs)) return;
     const int bps = rate_->bitrate();
+    const int frameMs = rate_->frameMs();
     enc_.setBitrate(bps);
     bitrate_.store(bps, std::memory_order_relaxed);
+    frameSamples_.store(frameMs * kSampleRate / 1000, std::memory_order_relaxed);
     bitrateChanges_.fetch_add(1, std::memory_order_relaxed);
-    qCInfo(lcAudio) << "opus bitrate ->" << bps / 1000 << "kbps (cc target" << transport_.targetBps() / 1000
-                    << "kbps)";
+    qCInfo(lcAudio) << "opus bitrate ->" << bps / 1000 << "kbps," << frameMs << "ms frames (cc target"
+                    << transport_.targetBps() / 1000 << "kbps)";
 }
 
 void AudioPipeline::analyse(const int16_t* pcm, int n)
@@ -323,6 +355,7 @@ AudioPipeline::Stats AudioPipeline::stats() const
     s.dred = enc_.dredEnabled();
     s.lbrr = enc_.lbrrEnabled();
     s.bitrateKbps = bitrate_.load() / 1000;
+    s.frameMs = frameSamples_.load() * 1000 / kSampleRate;
     s.bitrateChanges = bitrateChanges_.load();
     if (io_) {
         s.deviceLatencyMs = io_->deviceLatencyMs();
@@ -335,7 +368,7 @@ QString AudioPipeline::format(const Stats& s)
 {
     return QStringLiteral("audio tx %1 frames | rx %2 dec %3 conceal %4 (dred %5 fec %6 plc %7) underrun %8 late %9 drop %10\n"
                           "jb target %11 ms level %12 ms jitter p95 %13 ms | latency avg %14 ms p95 %15 ms (+%16 ms device)\n"
-                          "out %17 dBFS tone %18% | %19 | opus %28 kbps (changes %29) fec %20\n"
+                          "out %17 dBFS tone %18% | %19 | opus %28 kbps %30 ms (changes %29) fec %20\n"
                           "device cb %21 frames %22-%23 max gap %24 ms late %25 | late-after-wait %26 | drift-comp %27 ppm")
         .arg(s.framesSent)
         .arg(s.jb.received)
@@ -366,7 +399,8 @@ QString AudioPipeline::format(const Stats& s)
         .arg(s.jb.lateAfterWait)
         .arg(qRound(s.driftPpm))
         .arg(s.bitrateKbps)
-        .arg(s.bitrateChanges);
+        .arg(s.bitrateChanges)
+        .arg(s.frameMs);
 }
 
 } // namespace p2p::audio

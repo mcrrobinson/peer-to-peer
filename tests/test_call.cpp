@@ -3,6 +3,7 @@
 #include "app/call_controller.h"
 #include "net/crypto.h"
 
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QSignalSpy>
 #include <QTcpServer>
@@ -245,11 +246,56 @@ private slots:
         auto a = makePeer("alice", false, navi10Caps(), 0.0, imp), b = makePeer("bob", true);
         a->callAddress(addrOf(*b));
         QTRY_COMPARE(b->state(), State::InCall);
-        QTRY_VERIFY_WITH_TIMEOUT(a->mediaSession()->audioStats().bitrateKbps < 48, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(a->mediaSession()->audioStats().bitrateKbps > 0 && a->mediaSession()->audioStats().bitrateKbps < 48, 15000);
         const auto s = a->mediaSession()->audioStats();
         qInfo("tight link: opus %d kbps after %llu changes", s.bitrateKbps, (unsigned long long)s.bitrateChanges);
         QVERIFY(s.bitrateKbps >= 12);
-        QTRY_VERIFY_WITH_TIMEOUT(b->mediaSession()->audioStats().jb.decoded > 200, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(b->mediaSession()->audioStats().jb.decoded > 100, 8000); // 20 ms frames here
+        a->hangup();
+        QTRY_COMPARE(b->state(), State::Idle);
+    }
+
+    void audioWireRateOnTightLink()
+    {
+        // Same tight link: once audio has given way, measure what it costs
+        // on the wire (payload + audio header + transport header + AEAD tag
+        // + IPv4/UDP): 20 ms frames and the 6-byte header cut it from ~78 to ~49 kbps.
+        Impair imp;
+        imp.link.rateBps = 400'000;
+        imp.link.delayUs = 5'000;
+        auto a = makePeer("alice", false, navi10Caps(), 0.0, imp), b = makePeer("bob", true);
+        a->callAddress(addrOf(*b));
+        QTRY_COMPARE(b->state(), State::InCall);
+        QTRY_VERIFY_WITH_TIMEOUT(a->mediaSession()->audioStats().bitrateKbps > 0 && a->mediaSession()->audioStats().bitrateKbps < 48, 15000);
+        QTest::qWait(3000); // let the bitrate (and frame size) settle
+        constexpr uint64_t kPerPacket = 12 + 16 + 28;
+        const auto s0 = a->mediaSession()->audioStats();
+        const auto r0 = b->mediaSession()->audioStats();
+        const auto t0 = a->mediaSession()->transportStats();
+        QElapsedTimer t;
+        t.start();
+        QTest::qWait(3000);
+        const auto s1 = a->mediaSession()->audioStats();
+        const auto r1 = b->mediaSession()->audioStats();
+        const auto t1 = a->mediaSession()->transportStats();
+        const double sec = double(t.nsecsElapsed()) / 1e9;
+        const double packets = double(s1.framesSent - s0.framesSent);
+        const double wireKbps =
+            double((s1.bytesSent - s0.bytesSent) + (s1.framesSent - s0.framesSent) * kPerPacket) * 8 / sec / 1000;
+        const double payloadKbps = double(s1.bytesSent - s0.bytesSent) * 8 / sec / 1000;
+        const uint64_t underruns = r1.jb.underruns - r0.jb.underruns, concealed = r1.jb.concealed - r0.jb.concealed;
+        const uint64_t decoded = r1.jb.decoded - r0.jb.decoded;
+        qInfo("audio wire on tight link: opus %d kbps, %d ms frames, %.0f pkt/s, payload+hdr %.1f kbps, "
+              "wire %.1f kbps | rx decoded %llu concealed %llu underruns %llu, latency avg %.1f ms",
+              s1.bitrateKbps, s1.frameMs, packets / sec, payloadKbps, wireKbps, (unsigned long long)decoded,
+              (unsigned long long)concealed, (unsigned long long)underruns, r1.latencyAvgMs);
+        qInfo("  link: sent %llu packets, queue drops %llu, pacer drops %llu, jb late %llu",
+              (unsigned long long)(t1.packetsSent - t0.packetsSent),
+              (unsigned long long)(t1.simQueueDrops - t0.simQueueDrops),
+              (unsigned long long)(t1.pacerDropped - t0.pacerDropped), (unsigned long long)(r1.jb.late - r0.jb.late));
+        QVERIFY2(wireKbps < 60, qPrintable(QString::number(wireKbps)));
+        // Loss here is the link overflowing (video floor + FEC, plan.md 6(g)), so only check audio flows.
+        QVERIFY2(decoded + concealed >= 100, qPrintable(QString::number(decoded + concealed)));
         a->hangup();
         QTRY_COMPARE(b->state(), State::Idle);
     }
