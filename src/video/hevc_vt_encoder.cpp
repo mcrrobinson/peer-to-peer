@@ -7,6 +7,7 @@
 
 #include <QLoggingCategory>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -44,6 +45,14 @@ CFMutableDictionaryRef cfDict()
 
 void appendStartCode(std::vector<uint8_t>& v) { v.insert(v.end(), {0, 0, 0, 1}); }
 
+// Bounds on one frame's step on VideoToolbox's clock (see encode()). Up
+// to 100 ms (10 fps, what the text-mode ladder is sized for) a frame gets
+// its whole interval of the target; sparser frames get 100 ms of it.
+// Measured on an M3 (720p, 2 Mbps): VideoToolbox spends a frame's whole
+// gap up to ~0.4 s (83 kB frames at 3 fps = 1/3 s of link time each).
+constexpr int64_t kMinGapUs = 1'000;
+constexpr int64_t kMaxGapUs = 100'000;
+
 } // namespace
 
 struct HevcVtEncoder::Impl {
@@ -62,7 +71,12 @@ struct HevcVtEncoder::Impl {
     bool key = false;
     std::optional<int64_t> ltrToken; // set if the frame is an LTR
 
-    int64_t seq = 0;            // presentation index fed to VideoToolbox
+    int64_t seq = 0;            // frames fed to VideoToolbox
+    // VideoToolbox's clock (us): advances by each frame's real capture
+    // interval, clamped (see encode()), so the rate control spends the
+    // target per second of capture time whatever the frame rate.
+    int64_t ptsUs = 0;
+    int64_t lastCaptureUs = 0;
     int refBack = 0;
     uint64_t drops = 0;
     // Recent LTRs the receiver may still have, oldest first: our frame id,
@@ -276,14 +290,28 @@ bool HevcVtEncoder::encode(const VideoFrame& f, uint32_t id, bool forceKeyframe,
         refreshBase = d->refreshBase;
     }
 
+    // Presentation times step by the real capture intervals (frames skipped
+    // before the encoder included), so VideoToolbox's rate control sees the
+    // frame rate it actually gets: it budgets per unit of timestamp, and at
+    // seq / fps a 15 fps source on a 60 fps session got a quarter of the
+    // target (a 60 fps source on a 30 fps session twice it). The step is
+    // clamped: never backwards, and at most kMaxGapUs after an idle gap (a
+    // still screen), so sparse frames can't claim bursts of saved-up budget.
+    // Frames without a capture time step by the configured rate.
+    const int64_t nominalUs = 1'000'000 / std::max(1, d->cfg.fps);
+    int64_t stepUs = nominalUs;
+    if (f.captureUs > 0 && d->lastCaptureUs > 0)
+        stepUs = std::clamp<int64_t>(f.captureUs - d->lastCaptureUs, kMinGapUs, kMaxGapUs);
+    if (f.captureUs > 0) d->lastCaptureUs = std::max(d->lastCaptureUs, f.captureUs);
+    d->ptsUs += stepUs;
     const int64_t seq = d->seq++;
     {
         std::lock_guard l(d->m);
         d->waitingSeq = seq;
         d->done = false;
     }
-    const OSStatus st = VTCompressionSessionEncodeFrame(d->session, pb, CMTimeMake(seq, d->cfg.fps),
-                                                        CMTimeMake(1, d->cfg.fps), opts, nullptr, nullptr);
+    const OSStatus st = VTCompressionSessionEncodeFrame(d->session, pb, CMTimeMake(d->ptsUs, 1'000'000),
+                                                        CMTimeMake(stepUs, 1'000'000), opts, nullptr, nullptr);
     if (st != noErr) {
         qCWarning(lcVt) << "VTCompressionSessionEncodeFrame:" << st;
         return false;

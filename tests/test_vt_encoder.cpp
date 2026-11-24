@@ -40,12 +40,12 @@ void pattern(VideoFrame& f, int n)
     for (int k = 0; k < w * h / 200; ++k) f.y()[(rnd() * 65536u + rnd()) % (size_t(w) * size_t(h))] ^= 0x20;
 }
 
-bool openNative(VideoEncoder& enc, int w, int h, int kbps, Colour colour = Colour::Bt709Limited)
+bool openNative(VideoEncoder& enc, int w, int h, int kbps, Colour colour = Colour::Bt709Limited, int fps = 30)
 {
     VideoEncoder::Config c;
     c.width = w;
     c.height = h;
-    c.fps = 30;
+    c.fps = fps;
     c.bitrateKbps = kbps;
     c.colour = colour;
     QString why;
@@ -240,6 +240,98 @@ private slots:
             QVERIFY2(std::abs(kbps - rates[phase]) < rates[phase] * 0.2, "rate didn't follow");
         }
         QCOMPARE(keyframes, 1);
+    }
+
+    // Sources that deliver slower than the configured rate (a camera at 15
+    // fps in low light, a screen that only sends on damage): the encoded
+    // rate per second of capture time stays near the target (or, below
+    // 10 fps, 100 ms of it per frame). |gaps| are the
+    // frame intervals (ms) in turn; timestamps are virtual (frames go in as
+    // fast as VideoToolbox takes them), the last 3 s of 6 are measured.
+    void sparseInputKeepsRate_data()
+    {
+        QTest::addColumn<int>("fps");
+        QTest::addColumn<std::vector<int>>("gaps");
+        QTest::newRow("30 fps fed 30") << 30 << std::vector<int>{33, 33, 34};
+        QTest::newRow("60 fps fed 15") << 60 << std::vector<int>{67, 66, 67};
+        QTest::newRow("30 fps fed 15") << 30 << std::vector<int>{67, 66, 67};
+        QTest::newRow("30 fps fed 60") << 30 << std::vector<int>{17, 17, 16};
+        QTest::newRow("60 fps fed 10-30") << 60 << std::vector<int>{33, 100, 50, 67, 40, 90, 33, 75};
+        QTest::newRow("60 fps fed 3-10") << 60 << std::vector<int>{100, 250, 150, 300, 120, 200, 333, 110};
+    }
+    void sparseInputKeepsRate()
+    {
+        QFETCH(int, fps);
+        QFETCH(std::vector<int>, gaps);
+        const int kbps = 2000;
+        VideoEncoder enc;
+        if (!openNative(enc, 1280, 720, kbps, Colour::Bt709Limited, fps)) QSKIP("no native VideoToolbox HEVC encoder");
+        int64_t t = 1'000'000;
+        double bytes = 0, maxFrame = 0;
+        int frames = 0, outputs = 0;
+        for (int n = 0; t < 7'000'000; ++n) {
+            VideoFrame f;
+            f.allocate(1280, 720);
+            pattern(f, n);
+            f.captureUs = t;
+            const bool measured = t >= 4'000'000;
+            QVERIFY(enc.encode(f, n == 0, [&](const uint8_t*, size_t s, bool) {
+                if (!measured) return;
+                bytes += double(s);
+                maxFrame = std::max(maxFrame, double(s));
+                ++outputs;
+            }));
+            frames += measured;
+            t += int64_t(gaps[size_t(n) % gaps.size()]) * 1000;
+        }
+        // Gaps over 100 ms count as 100 ms (sparseFramesStayBounded).
+        double all = 0, counted = 0;
+        for (int g : gaps) {
+            all += g;
+            counted += std::min(g, 100);
+        }
+        const double expected = kbps * counted / all;
+        const double out = bytes * 8 / 3 / 1000;
+        qInfo("config %d fps, %d frames in 3 s: %.0f kbps (expected %.0f, %.0f%%), %d outputs, largest frame %.0f kB",
+              fps, frames, out, expected, 100 * out / expected, outputs, maxFrame / 1000);
+        QVERIFY2(std::abs(out - expected) < expected * 0.15, "encoded rate not within 15% of the expected rate");
+    }
+
+    // Frames far apart (a still screen with some typing) must not each
+    // spend the budget of their whole gap: VideoToolbox would (measured:
+    // ~83 kB frames at 3 fps and 2 Mbps, a third of a second of link time
+    // each). The encoder's clock steps at most 100 ms per frame, so they
+    // get at most 100 ms of the target. 30 fps for 2 s, then 3 fps with new
+    // content each frame for 5 s; the last 3 s are measured.
+    void sparseFramesStayBounded()
+    {
+        const int kbps = 2000;
+        const double cap = kbps * 100 / 8.0; // bytes in 100 ms
+        VideoEncoder enc;
+        if (!openNative(enc, 1280, 720, kbps)) QSKIP("no native VideoToolbox HEVC encoder");
+        int64_t t = 1'000'000;
+        double sum = 0, largest = 0;
+        int count = 0;
+        for (int n = 0; t < 8'000'000; ++n) {
+            VideoFrame f;
+            f.allocate(1280, 720);
+            pattern(f, n < 60 ? n : 100 * n);
+            f.captureUs = t;
+            const bool measured = t >= 5'000'000;
+            QVERIFY(enc.encode(f, n == 0, [&](const uint8_t*, size_t s, bool) {
+                if (!measured) return;
+                sum += double(s);
+                largest = std::max(largest, double(s));
+                ++count;
+            }));
+            t += n < 60 ? 33'333 : 333'333;
+        }
+        const double avg = sum / std::max(1, count);
+        qInfo("3 fps: %d frames, avg %.1f kB, largest %.1f kB (100 ms of target: %.1f kB)", count, avg / 1000,
+              largest / 1000, cap / 1000);
+        QVERIFY(count >= 8);
+        QVERIFY2(avg < cap * 1.25, "sparse frames spend more than ~100 ms of the target each");
+        QVERIFY2(largest < cap * 2, "a sparse frame took more than 200 ms of the target");
     }
 
     // Frames 38, 39 lost: frame 40 refreshes from an LTR the receiver has
