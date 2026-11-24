@@ -123,6 +123,7 @@ bool OpusDecoderWrapper::init(int sampleRate, int channels)
         if (dredDec_) { opus_dred_decoder_destroy(dredDec_); dredDec_ = nullptr; }
         dred_ = nullptr;
     }
+    dredPacket_.reserve(1500); // no allocation on the audio thread
     return true;
 }
 
@@ -136,14 +137,26 @@ int OpusDecoderWrapper::plc(int16_t* pcm, int frameSamples)
     return opus_decode(dec_, nullptr, 0, pcm, frameSamples, 0);
 }
 
+int OpusDecoderWrapper::dredAvailable(const uint8_t* next, int nextLen, int offset)
+{
+    const bool samePacket = dredParsedFor_ >= 0 && dredPacket_.size() == size_t(nextLen) &&
+                            std::memcmp(dredPacket_.data(), next, size_t(nextLen)) == 0;
+    if (samePacket && offset <= dredParsedFor_) return dredAvail_;
+    int dredEnd = 0;
+    dredAvail_ = opus_dred_parse(dredDec_, dred_, next, nextLen, offset, sampleRate_, &dredEnd, 0);
+    ++dredParses_;
+    dredPacket_.assign(next, next + nextLen);
+    dredParsedFor_ = offset;
+    return dredAvail_;
+}
+
 int OpusDecoderWrapper::conceal(const uint8_t* next, int nextLen, int distance, int16_t* pcm, int frameSamples,
                                 Method* used)
 {
     if (next && nextLen > 0 && distance > 0) {
         if (dredDec_ && dred_) {
             const int offset = distance * frameSamples; // start of the lost frame, before |next|
-            int dredEnd = 0;
-            const int avail = opus_dred_parse(dredDec_, dred_, next, nextLen, offset, sampleRate_, &dredEnd, 0);
+            const int avail = dredAvailable(next, nextLen, offset);
             if (avail > 0 && offset <= avail) {
                 const int n = opus_decoder_dred_decode(dec_, dred_, offset, pcm, frameSamples);
                 if (n > 0) {
