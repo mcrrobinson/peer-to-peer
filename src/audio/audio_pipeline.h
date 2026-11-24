@@ -49,6 +49,10 @@ public:
         // Follow the congestion controller's target (when it is enabled).
         bool adaptiveBitrate = true;
         int minBitrate = 12'000;
+        // LBRR: follow the measured loss with the Opus loss hint
+        // (LossHintController, opus.expectedLossPct as its lossy minimum);
+        // off, or with DRED: opus.expectedLossPct throughout.
+        bool adaptiveLossHint = true;
     };
 
     struct Stats {
@@ -70,6 +74,7 @@ public:
         bool processingActive = false, dred = false, lbrr = false;
         int bitrateKbps = 0;          // current Opus target
         uint64_t bitrateChanges = 0;
+        int lossHintPct = 0;          // current Opus expected-loss hint
         bool echoCancel = false, noiseSuppress = false, autoGain = false;
         QString device;
     };
@@ -102,6 +107,7 @@ private:
     void decodeOne(int64_t nowUs);
     void encodeAndSend();
     void adaptBitrate(int64_t nowUs);
+    void adaptLossHint(int64_t nowUs);
     void analyse(const int16_t* pcm, int n);
     double playoutRatio();
 
@@ -126,6 +132,8 @@ private:
     std::atomic<int64_t> reservedBps_{0};
     std::atomic<int> bitrate_{0};
     std::atomic<uint64_t> bitrateChanges_{0};
+    std::unique_ptr<LossHintController> lossHint_;
+    std::atomic<int> lossHintPct_{0};
     int capCount_ = 0;
     int64_t capStartUs_ = 0;
     uint32_t seq_ = 0, ts_ = 0;
