@@ -134,7 +134,10 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       (h) Priority pacer: NACK resends (`sendPaced(..., priority=true)`) go ahead of everything
       queued instead of behind the next frame's burst; 200 ms age drop and rate unchanged. Test
       `test_transport pacerSendsPriorityFirst`: resend queued behind 30 × 1200 B at 2 Mbps
-      arrives 31st of 31 (FIFO) → 1st; `pacerDropsStalePackets` covers the age drop.
+      arrives 31st of 31 (FIFO) → 1st (2nd when the pacer already holds packet 0; 8 of 8 runs
+      at load ~20: 1st ×7, 2nd ×1, all 31 in 152–155 ms). The check is "beats everything still
+      queued" (pos ≤ packets sent when it was queued + 1), not a fixed pos, so a descheduled test
+      thread can't fail it; `pacerDropsStalePackets` covers the age drop (5 sent / 25 dropped).
       (i) Start-up capacity cut for (a), **built but off** (`Config::startupCut`): until the
       first congestion signal, packets that queued ≥ 1 ms and ≥ their arrival gap give a
       per-packet capacity sample (bytes / gap, 64 µs arrivals); once ≥ 50 ms of busy time from

@@ -28,7 +28,8 @@ namespace p2p::net::cc {
 //    while the sender isn't using what it has (app limited).
 //  * Start-up (Config::startupCut, off by default: in a real call the gain
 //    didn't survive the encoder / rung interaction, see plan.md 6(a)): the
-//    target starts at max (a LAN keeps full quality from the first frame). Until the first congestion signal, the arrival spacing of
+//    target starts at max (a LAN keeps full quality from the first
+//    frame). Until the first congestion signal, the arrival spacing of
 //    packets that queued at the bottleneck gives a capacity sample (frame
 //    bursts go out unpaced, so the bottleneck spreads them; the median per-
 //    packet rate, so a Wi-Fi stall in one gap doesn't count). Once it covers
