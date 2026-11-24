@@ -78,6 +78,8 @@ private:
     std::unique_ptr<video::VideoSendStream> screenSend_;
     std::unique_ptr<video::VideoReceiveStream> screenRecv_;
     std::function<void(QString)> screenEnded_;
+    // Camera/screen split of the video budget; the idle screen's part is lent to the camera.
+    std::shared_ptr<video::ShareAllocator> shares_ = std::make_shared<video::ShareAllocator>();
     void updateBudgetShares();
     bool started_ = false;
     int64_t clockOffsetUs_ = 0;

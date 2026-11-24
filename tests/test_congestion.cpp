@@ -3,6 +3,7 @@
 #include "net/cc/congestion_controller.h"
 #include "net/cc/transport_feedback.h"
 #include "video/rate_ladder.h"
+#include "video/share_allocator.h"
 
 #include <QTest>
 
@@ -10,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <random>
+#include <unordered_map>
 
 using namespace p2p::net::cc;
 using p2p::video::buildLadder;
@@ -46,8 +48,15 @@ struct LinkSim {
     uint64_t nextPn = 1;
     int64_t linkFreeUs = 0;
     int64_t nextFrameUs = 0, nextAudioUs = 0, nextFeedbackUs = 0, pacerNextUs = 0;
-    std::deque<size_t> pacerQueue;
-    struct InFlight { int64_t at; uint64_t pn; uint8_t ecn; };
+    struct Queued { size_t bytes; uint8_t stream; uint64_t tag; };
+    std::deque<Queued> pacerQueue;
+    size_t pacerBytes = 0;
+    // Optional video source run every tick instead of the built-in one
+    // (which sends exactly the controller's video rate); |onDelivered| sees
+    // each video packet's tag when it reaches the receiver.
+    std::function<void()> source;
+    std::function<void(uint64_t tag)> onDelivered;
+    struct InFlight { int64_t at; uint64_t pn; uint8_t ecn; uint64_t tag; };
     std::deque<InFlight> inFlight;
     struct Fb { int64_t at; TransportFeedback fb; };
     std::deque<Fb> feedback;
@@ -56,7 +65,19 @@ struct LinkSim {
     uint64_t queueSamples = 0, lost = 0, targetSamples = 0;
     double sumTarget = 0;
 
-    void send(size_t bytes, uint8_t stream)
+    void enqueue(size_t bytes, uint8_t stream, uint64_t tag)
+    {
+        pacerQueue.push_back({bytes, stream, tag});
+        pacerBytes += bytes;
+    }
+    // Time the pacer needs to drain what it holds (0 when not pacing).
+    int64_t pacerQueueUs() const
+    {
+        const int64_t pace = cc.pacingBps(now);
+        return pace ? int64_t(double(pacerBytes) * 8e6 / double(pace)) : 0;
+    }
+
+    void send(size_t bytes, uint8_t stream, uint64_t tag = 0)
     {
         const uint64_t pn = nextPn++;
         cc.onPacketSent(pn, now, bytes, stream);
@@ -75,7 +96,7 @@ struct LinkSim {
         const int64_t twoPackets = int64_t(2 * 1468 * 8e6 / double(cfg.rateBps));
         const bool ce = cfg.ceThresholdUs > 0 && queued > std::max(cfg.ceThresholdUs, twoPackets);
         if (ce) ++w.ceMarked;
-        inFlight.push_back({linkFreeUs + cfg.delayUs, pn, uint8_t(ce ? 3 : 1)});
+        inFlight.push_back({linkFreeUs + cfg.delayUs, pn, uint8_t(ce ? 3 : 1), tag});
         sumQueue += double(queued);
         w.maxQueueUs = std::max(w.maxQueueUs, double(queued));
         ++queueSamples;
@@ -87,25 +108,30 @@ struct LinkSim {
             send(120, 0);
             nextAudioUs = now + 10'000;
         }
-        if (now >= nextFrameUs) {
+        if (source) {
+            source();
+        } else if (now >= nextFrameUs) {
             const double videoBps = std::max(0.0, double(cc.targetBps() - cc.streamBps(0)));
             size_t bytes = size_t(videoBps / 8.0 / cfg.fps);
             while (bytes > 0) {
                 const size_t n = std::min<size_t>(bytes, 1200);
-                pacerQueue.push_back(n + 40);
+                enqueue(n + 40, 1, 0);
                 bytes -= n;
             }
             nextFrameUs = now + 1'000'000 / cfg.fps;
         }
         const int64_t pace = cc.pacingBps(now);
         while (!pacerQueue.empty() && (pace == 0 || pacerNextUs <= now)) {
-            const size_t n = pacerQueue.front();
+            const Queued q = pacerQueue.front();
             pacerQueue.pop_front();
-            send(n, 1);
+            pacerBytes -= q.bytes;
+            const size_t n = q.bytes;
+            send(n, q.stream, q.tag);
             if (pace) pacerNextUs = std::max(pacerNextUs, now - 1'000) + int64_t(double(n) * 8e6 / double(pace));
         }
         while (!inFlight.empty() && inFlight.front().at <= now) {
             rx.onPacket(inFlight.front().pn, now, inFlight.front().ecn);
+            if (onDelivered && inFlight.front().tag) onDelivered(inFlight.front().tag);
             ++w.delivered;
             inFlight.pop_front();
         }
@@ -145,6 +171,208 @@ void report(const char* label, const LinkSim& s, const LinkSim::Window& w)
           label, w.avgTargetBps / 1e6, double(st.targetBps) / 1e6, w.avgQueueUs / 1000, w.maxQueueUs / 1000,
           w.lossRate * 100, (unsigned long long)w.ceMarked, (unsigned long long)st.delayEvents,
           (unsigned long long)st.lossEvents, (unsigned long long)st.ceEvents, double(st.srttUs) / 1000);
+}
+
+// Camera + screen share over one bottleneck, with a simple encoder model per
+// stream: each frame is its rung's rate / fps (x4 for a keyframe, which a
+// resolution change costs), frames are skipped while the pacer holds more
+// than 1.5 frame intervals, and each stream's rung follows its share of the
+// controller's video budget through its own RungSelector. The screen follows
+// a script of phases: idle (a ~150-byte repeat once a second), typing (a
+// change every 200 ms) and motion (every frame at the rung rate); the first
+// change after idle costs 3x a frame.
+struct SplitSim {
+    enum class Screen { Idle, Typing, Motion };
+    struct Phase { Screen mode; int64_t us; };
+    // Share of the video budget for stream 0 (camera) / 1 (screen), and what
+    // each stream sent: the policy under test.
+    std::function<double(int stream, int64_t nowUs)> share;
+    std::function<void(int stream, size_t bytes, double videoBps, int64_t nowUs)> sent = [](int, size_t, double, int64_t) {};
+
+    struct Encoder {
+        Encoder(std::vector<p2p::video::Rung> l, int f) : ladder(std::move(l)), fps(f) {}
+        RungSelector ladder;
+        int fps;
+        int w = 0, h = 0;
+        int64_t nextUs = 0;
+        uint64_t frames = 0, keyframes = 0, skipped = 0;
+    };
+    struct Result {
+        double idleCameraKbps = 0, idleCameraHeight = 0; // mean over camera frames while the screen idles
+        uint64_t cameraSwitches = 0, cameraKeyframes = 0, screenSwitches = 0, skipped = 0;
+        double wakeMaxMs = 0, wakeMeanMs = 0;     // first changed screen frame after idle: enqueued -> all delivered
+        double screenMeanMs = 0, screenP95Ms = 0; // every changed screen frame
+        int wakeLost = 0;
+        double maxQueueMs = 0, lossRate = 0;
+    };
+
+    explicit SplitSim(int64_t linkBps)
+        : sim(config(linkBps)), camera(buildLadder(12000, 300, 1280, 720, 30), 30),
+          screen(buildLadder(10000, 300, 1920, 1080, 10), 30)
+    {
+        sim.source = [this] { tick(); };
+        sim.onDelivered = [this](uint64_t tag) { delivered(tag); };
+    }
+
+    static LinkSim::Config config(int64_t linkBps)
+    {
+        LinkSim::Config c;
+        c.rateBps = linkBps;
+        c.delayUs = 10'000;
+        c.cc.maxBps = int64_t(12000 + 10000) * 1250 + 150'000; // as MediaSession sets it
+        c.cc.minBps = 300'000 + 80'000;
+        return c;
+    }
+
+    Result run(const std::vector<Phase>& warmup, const std::vector<Phase>& script)
+    {
+        measuring = false;
+        for (const auto& p : warmup) runPhase(p);
+        measuring = true;
+        const uint64_t camSw0 = camera.ladder.switches(), scrSw0 = screen.ladder.switches();
+        const uint64_t camKey0 = camera.keyframes, skip0 = camera.skipped + screen.skipped;
+        sim.w = {};
+        sim.lost = 0;
+        for (const auto& p : script) runPhase(p);
+        Result r;
+        r.idleCameraKbps = idleSamples ? idleKbpsSum / double(idleSamples) : 0;
+        r.idleCameraHeight = idleSamples ? idleHeightSum / double(idleSamples) : 0;
+        r.cameraSwitches = camera.ladder.switches() - camSw0;
+        r.screenSwitches = screen.ladder.switches() - scrSw0;
+        r.cameraKeyframes = camera.keyframes - camKey0;
+        r.skipped = camera.skipped + screen.skipped - skip0;
+        for (double ms : wakeMs) {
+            r.wakeMaxMs = std::max(r.wakeMaxMs, ms);
+            r.wakeMeanMs += ms / double(wakeMs.size());
+        }
+        r.wakeLost = wakes - int(wakeMs.size());
+        if (!screenMs.empty()) {
+            for (double ms : screenMs) r.screenMeanMs += ms / double(screenMs.size());
+            auto v = screenMs;
+            std::sort(v.begin(), v.end());
+            r.screenP95Ms = v[size_t(double(v.size() - 1) * 0.95)];
+        }
+        r.maxQueueMs = sim.w.maxQueueUs / 1000;
+        r.lossRate = sim.w.sent ? double(sim.lost) / double(sim.w.sent) : 0;
+        return r;
+    }
+
+    LinkSim sim;
+    Encoder camera, screen;
+
+private:
+    struct Pending { int64_t enqueuedUs; int packets; bool wake; };
+    std::unordered_map<uint64_t, Pending> pending;
+    uint64_t nextTag = 1;
+    Screen mode = Screen::Motion;
+    bool measuring = false, wakePending = false;
+    double idleKbpsSum = 0, idleHeightSum = 0;
+    uint64_t idleSamples = 0;
+    int wakes = 0;
+    std::vector<double> wakeMs, screenMs;
+
+    void runPhase(const Phase& p)
+    {
+        if (mode == Screen::Idle && p.mode != Screen::Idle) wakePending = true;
+        mode = p.mode;
+        const int64_t end = sim.now + p.us;
+        while (sim.now < end) sim.step();
+    }
+
+    void delivered(uint64_t tag)
+    {
+        auto it = pending.find(tag);
+        if (it == pending.end()) return;
+        if (--it->second.packets > 0) return;
+        const double ms = double(sim.now - it->second.enqueuedUs) / 1000.0;
+        if (measuring) {
+            screenMs.push_back(ms);
+            if (it->second.wake) wakeMs.push_back(ms);
+        }
+        pending.erase(it);
+    }
+
+    void tick()
+    {
+        const int64_t now = sim.now;
+        if (now >= camera.nextUs) {
+            frame(camera, 0, false, 1.0, false);
+            camera.nextUs = now + 1'000'000 / camera.fps;
+            if (measuring && mode == Screen::Idle) {
+                idleKbpsSum += camera.ladder.rung().kbps;
+                idleHeightSum += camera.h;
+                ++idleSamples;
+            }
+        }
+        if (now >= screen.nextUs) {
+            int64_t interval = 1'000'000 / screen.fps;
+            bool repeat = false;
+            switch (mode) {
+            case Screen::Idle: repeat = true; interval = 1'000'000; break;
+            case Screen::Typing: interval = 200'000; break;
+            case Screen::Motion: break;
+            }
+            const bool wake = wakePending && !repeat;
+            if (frame(screen, 1, repeat, wake ? 3.0 : 1.0, wake) && wake) wakePending = false;
+            screen.nextUs = now + interval;
+        }
+    }
+
+    bool frame(Encoder& e, int stream, bool repeat, double scale, bool wake)
+    {
+        const int64_t now = sim.now;
+        const double videoBps = std::max(0.0, double(sim.cc.targetBps() - sim.cc.streamBps(0)));
+        e.ladder.update(videoBps * share(stream, now) / 1000.0, now);
+        if (sim.pacerQueueUs() > 1'500'000 / e.fps) {
+            ++e.skipped;
+            return false;
+        }
+        const auto& r = e.ladder.rung();
+        const double frameBytes = double(r.kbps) * 125.0 / e.fps;
+        size_t bytes = repeat ? 150 : size_t(frameBytes * scale);
+        if (r.width != e.w || r.height != e.h) { // (re-)open at a new size: IDR
+            e.w = r.width;
+            e.h = r.height;
+            bytes = size_t(std::max(double(bytes), frameBytes) * 4);
+            ++e.keyframes;
+            repeat = false;
+        }
+        ++e.frames;
+        sent(stream, bytes, videoBps, now);
+        const uint64_t tag = stream == 1 && !repeat ? nextTag++ : 0;
+        int packets = 0;
+        for (size_t left = bytes; left > 0;) {
+            const size_t n = std::min<size_t>(left, 1200);
+            sim.enqueue(n + 40, uint8_t(stream + 1), tag);
+            left -= n;
+            ++packets;
+        }
+        if (tag) {
+            pending[tag] = {now, packets, wake};
+            if (wake && measuring) ++wakes;
+        }
+        return true;
+    }
+};
+
+void reportSplit(const char* label, const SplitSim::Result& r)
+{
+    qInfo("%s: camera while screen idle %.0f kbps / %.0f lines | switches camera %llu screen %llu, camera keyframes "
+          "%llu, skipped %llu | screen wake frame mean %.1f max %.1f ms (lost %d), screen frames mean %.1f p95 %.1f ms "
+          "| queue max %.1f ms, loss %.2f%%",
+          label, r.idleCameraKbps, r.idleCameraHeight, (unsigned long long)r.cameraSwitches,
+          (unsigned long long)r.screenSwitches, (unsigned long long)r.cameraKeyframes, (unsigned long long)r.skipped,
+          r.wakeMeanMs, r.wakeMaxMs, r.wakeLost, r.screenMeanMs, r.screenP95Ms, r.maxQueueMs, r.lossRate * 100);
+}
+
+// A shared screen that mostly sits still: slide flips, some typing, a short
+// video.
+std::vector<SplitSim::Phase> shareScript()
+{
+    using S = SplitSim::Screen;
+    return {{S::Idle, 30'000'000}, {S::Motion, 1'000'000}, {S::Idle, 30'000'000}, {S::Typing, 5'000'000},
+            {S::Idle, 30'000'000}, {S::Motion, 10'000'000}, {S::Idle, 20'000'000}, {S::Typing, 2'000'000},
+            {S::Idle, 4'000'000},  {S::Typing, 2'000'000}, {S::Idle, 20'000'000}};
 }
 
 } // namespace
@@ -388,6 +616,98 @@ private slots:
         // A severe drop still goes straight down past the previous rung.
         feed(400, 300'000);
         QVERIFY(s.rung().kbps <= 400);
+    }
+
+    void shareAllocatorLendsIdleScreen()
+    {
+        using p2p::video::ShareAllocator;
+        using St = ShareAllocator::Stream;
+        ShareAllocator a;
+        const double bps = 2'800'000;
+        int64_t t = 1'000'000;
+        // One stream alone gets everything.
+        a.setSending(true, false, t);
+        QCOMPARE(a.share(St::Camera, t), 1.0);
+        // Screen starts: busy at first, the fixed split.
+        a.setSending(true, true, t);
+        QCOMPARE(a.share(St::Camera, t), 0.35);
+        QCOMPARE(a.share(St::Screen, t), 0.65);
+        // Idle repeats only: lent after the quiet spell, not before.
+        for (int i = 1; i <= 4; ++i) {
+            a.onSent(St::Screen, 150, bps, t + i * 1'000'000);
+            QCOMPARE(a.share(St::Camera, t + i * 1'000'000 + 1), i < 3 ? 0.35 : 0.85);
+        }
+        t += 4'000'000;
+        QCOMPARE(a.share(St::Screen, t), 0.65); // the screen's own share never sags
+        // A changed frame (a slide flip): given back at once.
+        a.onSent(St::Screen, 20'000, bps, t);
+        QCOMPARE(a.share(St::Camera, t), 0.35);
+        QCOMPARE(a.share(St::Camera, t + 2'900'000), 0.35);
+        QCOMPARE(a.share(St::Camera, t + 3'000'000), 0.85);
+        t += 3'000'000;
+        // Small changes the reserve carries (cursor blink): still lent.
+        a.onSent(St::Screen, 600, bps, t);
+        QCOMPARE(a.share(St::Camera, t), 0.85);
+        // Many small changes: their rate wakes the screen.
+        for (int i = 1; i <= 30; ++i) a.onSent(St::Screen, 1500, bps, t + i * 33'000);
+        QCOMPARE(a.share(St::Camera, t + 1'000'000), 0.35);
+        // Screen stops: the camera alone again; restarting is busy again.
+        a.setSending(true, false, t + 5'000'000);
+        QCOMPARE(a.share(St::Camera, t + 5'000'000), 1.0);
+        a.setSending(true, true, t + 10'000'000);
+        QCOMPARE(a.share(St::Camera, t + 10'000'000), 0.35);
+    }
+
+    // Camera + mostly idle screen share on a tight link: the fixed 65/35
+    // split vs the allocator lending the idle screen's budget to the camera.
+    void splitWhileScreenIdles()
+    {
+        for (int64_t link : {3'000'000, 6'000'000}) {
+            const auto b = runSplit(link, shareScript(), false);
+            reportSplit(qPrintable(QStringLiteral("static split, %1 Mbps").arg(double(link) / 1e6)), b);
+            const auto a = runSplit(link, shareScript(), true);
+            reportSplit(qPrintable(QStringLiteral("allocator, %1 Mbps").arg(double(link) / 1e6)), a);
+            // More camera while the screen idles...
+            QVERIFY2(a.idleCameraKbps > 1.2 * b.idleCameraKbps, qPrintable(QString::number(a.idleCameraKbps)));
+            QVERIFY(a.idleCameraHeight >= b.idleCameraHeight - 10);
+            // ...without hurting the screen or the link when it wakes.
+            QCOMPARE(a.lossRate, 0.0);
+            QCOMPARE(a.wakeLost, 0);
+            QVERIFY2(a.wakeMaxMs < b.wakeMaxMs + 25, qPrintable(QString::number(a.wakeMaxMs)));
+            QVERIFY2(a.screenP95Ms < b.screenP95Ms * 1.2 + 2, qPrintable(QString::number(a.screenP95Ms)));
+            QVERIFY2(a.maxQueueMs < b.maxQueueMs + 15, qPrintable(QString::number(a.maxQueueMs)));
+            QVERIFY(a.skipped == 0);
+            // The price: about a keyframe each way per long idle spell (5 here).
+            QVERIFY2(a.cameraKeyframes <= b.cameraKeyframes + 10, qPrintable(QString::number(a.cameraKeyframes)));
+        }
+        // Typing alone keeps the screen busy: nothing is lent, same as before.
+        using S = SplitSim::Screen;
+        const std::vector<SplitSim::Phase> typing{{S::Typing, 60'000'000}};
+        const auto b = runSplit(3'000'000, typing, false), a = runSplit(3'000'000, typing, true);
+        reportSplit("typing, static", b);
+        reportSplit("typing, allocator", a);
+        QCOMPARE(a.cameraSwitches, b.cameraSwitches);
+        QCOMPARE(a.cameraKeyframes, b.cameraKeyframes);
+        QCOMPARE(a.screenMeanMs, b.screenMeanMs);
+    }
+
+private:
+    static SplitSim::Result runSplit(int64_t linkBps, const std::vector<SplitSim::Phase>& script, bool allocator)
+    {
+        using p2p::video::ShareAllocator;
+        using St = ShareAllocator::Stream;
+        SplitSim s(linkBps);
+        ShareAllocator alloc;
+        alloc.setSending(true, true, s.sim.now);
+        if (allocator) {
+            s.share = [&](int stream, int64_t now) { return alloc.share(stream ? St::Screen : St::Camera, now); };
+            s.sent = [&](int stream, size_t bytes, double videoBps, int64_t now) {
+                alloc.onSent(stream ? St::Screen : St::Camera, bytes, videoBps, now);
+            };
+        } else {
+            s.share = [](int stream, int64_t) { return stream == 0 ? 0.35 : 0.65; };
+        }
+        return s.run({{SplitSim::Screen::Motion, 15'000'000}}, script);
     }
 };
 

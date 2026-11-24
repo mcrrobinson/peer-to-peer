@@ -4,6 +4,7 @@
 #include "video/video_decoder.h"
 #include "video/video_encoder.h"
 #include "video/rate_ladder.h"
+#include "video/share_allocator.h"
 #include "video/video_packetizer.h"
 #include "video/window_fec.h"
 #include "video/video_source.h"
@@ -98,9 +99,14 @@ public:
     void stop();
     bool running() const { return running_; }
     void setScreenConfig(const ScreenConfig& s) { cfg_.screen = s; } // while stopped
-    // Share of the controller's video budget this stream may use (camera
-    // and screen split it while both run).
-    void setBudgetShare(double s) { share_ = s; }
+    // Camera and screen split the controller's video budget through a
+    // shared allocator while both run (none: this stream gets it all).
+    // Before start().
+    void setShareAllocator(std::shared_ptr<ShareAllocator> a, ShareAllocator::Stream role)
+    {
+        alloc_ = std::move(a);
+        role_ = role;
+    }
     Stats stats() const;
 
 private:
@@ -125,7 +131,9 @@ private:
     std::unique_ptr<VideoSource> source_;
     std::mutex sourceMutex_; // source_ vs. keyframe requests from the receive thread
     std::atomic<bool> running_{false};
-    std::atomic<double> share_{1.0};
+    std::shared_ptr<ShareAllocator> alloc_;
+    ShareAllocator::Stream role_ = ShareAllocator::Stream::Camera;
+    double availBps_ = 0; // the video budget (target - audio) the last frame was sized for
     int ladderSrcW_ = 0, ladderSrcH_ = 0;
     std::unique_ptr<VideoEncoder> encoder_;
     bool encoderFailed_ = false;

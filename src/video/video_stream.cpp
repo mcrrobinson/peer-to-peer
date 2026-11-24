@@ -311,7 +311,9 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     if (cc) {
         // What the controller leaves for this encoder: minus audio, minus FEC overhead.
         const double avail = double(transport_.targetBps() - transport_.streamBps(net::wire::kAudio));
-        const double budget = std::max(0.0, avail) * share_.load() / (1.0 + lastFecRate_) / 1000.0;
+        const double share = alloc_ ? alloc_->share(role_, now) : 1.0;
+        availBps_ = std::max(0.0, avail);
+        const double budget = std::max(0.0, avail) * share / (1.0 + lastFecRate_) / 1000.0;
         if (ladder_->update(budget, now)) {
             const auto& r = ladder_->rung();
             qCInfo(lcVideo).noquote() << QStringLiteral("rate ladder -> %1 kbps %2x%3 (budget %4 kbps)")
@@ -324,7 +326,7 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
         }
         // FEC may only use what is left above the chosen rung: at the lowest
         // rung, loss-driven FEC must not push the stream past the target.
-        fecCap_ = std::max(0.0, std::max(0.0, avail) * share_.load() / (ladder_->rung().kbps * 1000.0) - 1.0);
+        fecCap_ = std::max(0.0, std::max(0.0, avail) * share / (ladder_->rung().kbps * 1000.0) - 1.0);
         {
             std::lock_guard l(statsMutex_);
             st_.budgetKbps = budget;
@@ -455,6 +457,7 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
         return;
     }
     if (bytes == 0) return;
+    if (alloc_) alloc_->onSent(role_, bytes, availBps_, nowUs());
     ++st_.encoded;
     if (wasKey) ++st_.keyframes;
     if (recovering && !wasKey) ++st_.recoveries;

@@ -56,6 +56,7 @@ add_library(p2pcore STATIC
     src/video/window_fec.h        src/video/window_fec.cpp
     src/video/video_decoder.h     src/video/video_decoder.cpp
     src/video/rate_ladder.h       src/video/rate_ladder.cpp
+    src/video/share_allocator.h   src/video/share_allocator.cpp
     src/video/latency_stages.cpp
     src/video/flash_source.cpp
     src/video/video_stream.h      src/video/video_stream.cpp

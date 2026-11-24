@@ -1,5 +1,7 @@
 #include "app/media_session.h"
 
+#include "core/clock.h"
+
 #include <QLoggingCategory>
 
 #include <cmath>
@@ -10,7 +12,6 @@ namespace p2p::app {
 
 namespace {
 constexpr char kMediaKeyContext[8] = {'p', '2', 'p', 'm', 'e', 'd', 'i', 'a'};
-constexpr double kScreenShare = 0.65; // of the video budget while camera and screen both send
 
 QString formatSend(const char* label, const video::VideoSendStream::Stats& v)
 {
@@ -138,6 +139,7 @@ bool MediaSession::start(const crypto::SessionKeys& keys, const QHostAddress& re
     if (sendCamera && cfg_.video.source != video::VideoStreamConfig::Source::None) {
         videoSend_ = std::make_unique<video::VideoSendStream>(cfg_.video, *sendCamera, transport_,
                                                               net::wire::kCamera, QStringLiteral("local"));
+        videoSend_->setShareAllocator(shares_, video::ShareAllocator::Stream::Camera);
         videoSend_->attach();
     }
     if (recvCamera) {
@@ -153,6 +155,7 @@ bool MediaSession::start(const crypto::SessionKeys& keys, const QHostAddress& re
         };
         screenSend_ = std::make_unique<video::VideoSendStream>(sc, *sendScreen, transport_, net::wire::kScreen,
                                                                QStringLiteral("local-screen"));
+        screenSend_->setShareAllocator(shares_, video::ShareAllocator::Stream::Screen);
         screenSend_->attach();
     }
     if (recvScreen) {
@@ -244,8 +247,7 @@ void MediaSession::updateBudgetShares()
 {
     const bool screen = sharingScreen();
     const bool camera = videoSend_ && videoSend_->running();
-    if (videoSend_) videoSend_->setBudgetShare(screen ? 1.0 - kScreenShare : 1.0);
-    if (screenSend_) screenSend_->setBudgetShare(camera ? kScreenShare : 1.0);
+    shares_->setSending(camera, screen, nowUs());
 }
 
 void MediaSession::stop()

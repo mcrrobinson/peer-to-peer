@@ -143,6 +143,20 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       or hangup. Test `screenShareStartsStopsAndRestarts` (1080p pattern source). Verified in the
       GUI on GNOME Wayland (1920x1080 via the portal, both directions).
       **Deferred:** DMA-BUF zero-copy capture → phase 9 (SHM + swscale for now).
+      **Demand-aware split** (2026-11-24, `share_allocator.h`): the fixed 65/35 split left an idle
+      screen (1 tiny repeat/s, VT never pads) holding 65% unused while the camera ran at 35%. Now
+      the screen keeps its 65% (its rung never sags, a change is never starved) and an idle screen
+      lends all but a 15% reserve to the camera (85%). Busy = a frame bigger than the reserve
+      carries in 50 ms, or its 1 s rate ×1.3 over the reserve; lent again only after 3 s quiet
+      (then the ladder's 2 s up-step); given back on the camera's next frame. Test
+      `splitWhileScreenIdles` (LinkSim + rung/IDR encoder model, camera 720p30 + text screen,
+      scripted idle/flip/typing/video, 3 min): 3 Mbps link — camera while the screen idles
+      819 → 1063 kbps mean (steady 692 kbps 960×540 → 1412 kbps 1280×720), camera keyframes 3 → 7
+      (an IDR up and one down per long idle spell), wake frame max 69 → 76 ms, screen p95
+      60 → 54 ms, queue max 63 → 64 ms, no loss; 6 Mbps — 1411 → 2323 kbps (same size: no extra
+      IDRs), wake max 71 → 86 ms, queue max 65 → 75 ms. Typing alone stays busy: identical to
+      before. A wake counts as a failed probe in `RungSelector`, so the camera's backoff (10–80 s)
+      also damps re-borrowing. Simulated only; not yet checked in a real call.
 - [ ] **8 AV1 + negotiation matrix** — *skipped for now (user, 2026-11-22); phase 9 next.* SVT-AV1 RTC preset with screen-content tools, dav1d,
       hardware AV1 where present; exercise every encoder/decoder pairing end to end.
 - [x] **9 Latency work** — sub-frame slice send, zero-copy (V4L2/DMA-BUF→VA-API, VA-API→RHI),
