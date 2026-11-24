@@ -102,9 +102,21 @@ void AudioPipeline::process(const int16_t* in, int16_t* out, int frames)
     lastCallbackUs_ = now;
 
     // Playout first, so the echo source can loop it straight back.
-    const double ratio = playoutRatio();
-    while (playout_.size() < playout_.required(frames, ratio)) decodeOne(now);
-    playout_.pull(out, frames, ratio);
+    const auto d = playoutDecision();
+    if (d.accelerate > 0) {
+        // Well over target: decode ahead (the jitter buffer holds plenty) so
+        // a full pitch-period search fits, then cut one period.
+        auto level = [this] { std::lock_guard lock(jbMutex_); return jb_.levelFrames(); };
+        while (playout_.editable() < kAccelerateInputSamples && level() >= 2) decodeOne(now);
+        const auto cut = playout_.accelerate(d.accelerate);
+        if (cut.removed > 0) {
+            rate_.removed(cut.removed);
+            accelerateCuts_.fetch_add(1, std::memory_order_relaxed);
+            accelerateSamples_.fetch_add(uint64_t(cut.removed), std::memory_order_relaxed);
+        }
+    }
+    while (playout_.size() < playout_.required(frames, d.ratio)) decodeOne(now);
+    playout_.pull(out, frames, d.ratio);
 
     for (int i = 0; i < frames; ++i) {
         int16_t s = 0;
@@ -176,24 +188,20 @@ void AudioPipeline::decodeOne(int64_t nowUs)
     playout_.push(pcm, n);
 }
 
-double AudioPipeline::playoutRatio()
+PlayoutController::Decision AudioPipeline::playoutDecision()
 {
-    // Steer playout speed so that buffered audio (jitter buffer + decoded
-    // backlog) tracks the jitter-buffer target. A proportional controller on
-    // a ~200 ms smoothed level absorbs sound-card clock drift (hundreds of
-    // ppm) and drains bursts without audible frame drops. Clamped to +-2 %.
-    int level = 0, target = 1;
+    // Steer playout so that buffered audio (jitter buffer + decoded backlog)
+    // tracks the jitter-buffer target (see PlayoutController).
+    int level = 0, target = 0;
     {
         std::lock_guard lock(jbMutex_);
         level = jb_.levelFrames();
-        target = jb_.targetFrames();
+        target = jb_.targetSamples();
     }
     const double buffered = double(level) * kFrameSamples + playout_.buffered();
-    smoothedBufferedSamples_ += 0.05 * (buffered - smoothedBufferedSamples_);
-    const double desired = double(target) * kFrameSamples + kFrameSamples / 2.0;
-    const double ratio = std::clamp(1.0 + 0.5 * (smoothedBufferedSamples_ - desired) / kSampleRate, 0.98, 1.02);
-    ratio_.store(ratio, std::memory_order_relaxed);
-    return ratio;
+    const auto d = rate_.update(buffered, double(target) + kDesiredOverTargetSamples);
+    ratio_.store(d.ratio, std::memory_order_relaxed);
+    return d;
 }
 
 void AudioPipeline::encodeAndSend()
@@ -253,7 +261,7 @@ AudioPipeline::Stats AudioPipeline::stats() const
     {
         std::lock_guard lock(jbMutex_);
         s.jb = jb_.stats();
-        s.targetMs = jb_.targetFrames() * 10;
+        s.targetMs = jb_.targetSamples() * 1000 / kSampleRate;
         s.levelMs = jb_.levelFrames() * 10;
         s.jitterP95Ms = jb_.jitterP95Ms();
     }
@@ -280,6 +288,8 @@ AudioPipeline::Stats AudioPipeline::stats() const
     s.maxCallbackGapMs = double(maxGapUs_.load()) / 1000.0;
     s.lateCallbacks = lateCallbacks_.load();
     s.driftPpm = (ratio_.load() - 1.0) * 1e6;
+    s.accelerateCuts = accelerateCuts_.load();
+    s.accelerateMs = double(accelerateSamples_.load()) * 1000.0 / kSampleRate;
     s.processingActive = apm_.active();
     s.echoCancel = apm_.echoCancel();
     s.noiseSuppress = apm_.noiseSuppress();
@@ -297,7 +307,7 @@ QString AudioPipeline::format(const Stats& s)
     return QStringLiteral("audio tx %1 frames | rx %2 dec %3 conceal %4 (dred %5 fec %6 plc %7) underrun %8 late %9 drop %10\n"
                           "jb target %11 ms level %12 ms jitter p95 %13 ms | latency avg %14 ms p95 %15 ms (+%16 ms device)\n"
                           "out %17 dBFS tone %18% | %19 | DRED %20\n"
-                          "device cb %21 frames %22-%23 max gap %24 ms late %25 | late-after-wait %26 | drift-comp %27 ppm")
+                          "device cb %21 frames %22-%23 max gap %24 ms late %25 | late-after-wait %26 | drift-comp %27 ppm accel %28 (%29 ms)")
         .arg(s.framesSent)
         .arg(s.jb.received)
         .arg(s.jb.decoded)
@@ -325,7 +335,9 @@ QString AudioPipeline::format(const Stats& s)
         .arg(s.maxCallbackGapMs, 0, 'f', 1)
         .arg(s.lateCallbacks)
         .arg(s.jb.lateAfterWait)
-        .arg(qRound(s.driftPpm));
+        .arg(qRound(s.driftPpm))
+        .arg(s.accelerateCuts)
+        .arg(s.accelerateMs, 0, 'f', 0);
 }
 
 } // namespace p2p::audio

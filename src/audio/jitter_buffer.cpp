@@ -8,11 +8,17 @@ namespace {
 constexpr uint32_t kResetGapFrames = 3000; // ~30 s jump => treat as a new stream
 }
 
-JitterBuffer::JitterBuffer(Config cfg) : cfg_(cfg), baseTarget_(cfg.minTargetFrames) {}
+JitterBuffer::JitterBuffer(Config cfg) : cfg_(cfg), baseTargetSamples_(cfg.minTargetFrames * cfg.frameSamples) {}
+
+int JitterBuffer::targetSamples() const
+{
+    return std::clamp(baseTargetSamples_ + boost_ * cfg_.frameSamples, cfg_.minTargetFrames * cfg_.frameSamples,
+                      cfg_.maxTargetFrames * cfg_.frameSamples);
+}
 
 int JitterBuffer::targetFrames() const
 {
-    return std::clamp(baseTarget_ + boost_, cfg_.minTargetFrames, cfg_.maxTargetFrames);
+    return (targetSamples() + cfg_.frameSamples - 1) / cfg_.frameSamples;
 }
 
 int JitterBuffer::levelFrames() const
@@ -76,9 +82,11 @@ void JitterBuffer::updateJitter(const EncodedFrame& f)
     std::nth_element(dv.begin(), dv.begin() + long(std::min(k, dv.size() - 1)), dv.end());
     jitterP95Us_ = dv[std::min(k, dv.size() - 1)];
 
-    const int64_t frameUs = int64_t(cfg_.frameSamples) * 1'000'000 / cfg_.sampleRate;
-    const int frames = int((jitterP95Us_ + cfg_.marginUs + frameUs - 1) / frameUs);
-    baseTarget_ = std::clamp(frames, cfg_.minTargetFrames, cfg_.maxTargetFrames);
+    // Kept in samples: the playout controller steers to sample resolution,
+    // so rounding up to whole frames would only add delay.
+    const int64_t samples = (jitterP95Us_ + cfg_.marginUs) * cfg_.sampleRate / 1'000'000;
+    baseTargetSamples_ = int(std::clamp<int64_t>(samples, int64_t(cfg_.minTargetFrames) * cfg_.frameSamples,
+                                                 int64_t(cfg_.maxTargetFrames) * cfg_.frameSamples));
 }
 
 void JitterBuffer::discardTo(uint32_t seq)

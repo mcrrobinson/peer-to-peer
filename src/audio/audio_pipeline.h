@@ -5,6 +5,7 @@
 #include "audio/drift_resampler.h"
 #include "audio/jitter_buffer.h"
 #include "audio/opus_codec.h"
+#include "audio/playout_controller.h"
 
 #include <QString>
 
@@ -34,6 +35,12 @@ public:
     static constexpr int kSampleRate = 48000;
     static constexpr int kFrameSamples = 480; // 10 ms
     static constexpr int kToneHz = 500;       // 5 whole cycles per 10 ms frame
+    // Playout aims at the jitter-buffer target plus this much decoded audio
+    // (the frame-granular level already counts the frame about to be decoded;
+    // 1 ms keeps the read position clear of the next decode).
+    static constexpr double kDesiredOverTargetSamples = 48;
+    // Decoded audio an accelerate cut needs to search (2 x the 15 ms max lag).
+    static constexpr int kAccelerateInputSamples = 1440;
 
     struct Config {
         Source source = Source::Mic;
@@ -63,6 +70,8 @@ public:
         double maxCallbackGapMs = 0;
         uint64_t lateCallbacks = 0;  // gap > 1.5x the nominal period
         double driftPpm = 0;          // current playout rate correction
+        uint64_t accelerateCuts = 0;  // pitch periods cut to drain a backlog
+        double accelerateMs = 0;
         bool processingActive = false, dred = false;
         bool echoCancel = false, noiseSuppress = false, autoGain = false;
         QString device;
@@ -93,7 +102,7 @@ private:
     void decodeOne(int64_t nowUs);
     void encodeAndSend();
     void analyse(const int16_t* pcm, int n);
-    double playoutRatio();
+    PlayoutController::Decision playoutDecision();
 
     Config cfg_;
     net::MediaTransport& transport_;
@@ -108,7 +117,7 @@ private:
 
     // audio-thread state
     DriftResampler playout_;          // decoded audio, drift-compensated on the way out
-    double smoothedBufferedSamples_ = 0;
+    PlayoutController rate_;
     int16_t capFrame_[kFrameSamples]{};
     int capCount_ = 0;
     int64_t capStartUs_ = 0;
@@ -121,6 +130,7 @@ private:
     std::atomic<int> minCbFrames_{1 << 30}, maxCbFrames_{0};
     std::atomic<int64_t> maxGapUs_{0};
     std::atomic<double> ratio_{1.0};
+    std::atomic<uint64_t> accelerateCuts_{0}, accelerateSamples_{0};
     int64_t lastCallbackUs_ = 0;
 
     std::atomic<bool> muted_{false};

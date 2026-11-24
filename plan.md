@@ -51,7 +51,8 @@ Other flags: `--cc on|off`, `--min-video-bitrate`, `--fec auto|off|<pct>`, `--no
   thread), `fec` (GF(256) Cauchy Reed-Solomon erasure code),
   `cc/transport_feedback` (RFC 8888-like reports, overlapping ranges), `cc/congestion_controller`.
 - `src/audio`: miniaudio device I/O, Opus 10 ms VOIP 48 kbps + LBRR (or DRED), adaptive jitter
-  buffer (p95 jitter target, DRED→FEC→PLC concealment), drift resampler, optional APM.
+  buffer (p95 jitter target in samples, DRED→FEC→PLC concealment), `playout_controller` (drift
+  resampler ratio with a unity dead band, pitch-synchronous accelerate via `time_stretch`), optional APM.
 - `src/video`: V4L2 camera (MJPEG→NV12 via swscale, BT.601→709), test pattern with a 32-bit frame
   code readable after decode, VA-API/x265/SVT-AV1 encoder (CBR, VBV ≈ 1 frame, P-only, IDR on
   demand), VA-API/dav1d decoder, packetizer + `FrameAssembler`, `rate_ladder` (rungs ×0.7, resolution
@@ -86,6 +87,30 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
 ## Status
 - [x] **1 Skeleton**, **2 Signalling** — discovery, encrypted control channel, negotiation, UI.
 - [x] **3 Audio** — capture→playout hand-off ~25–35 ms on real devices.
+      - [x] Sample-resolution target, unity dead band, WSOLA accelerate (2026-11-24). Theory: the
+            target was rounded up to whole 10 ms frames and playout aimed half a frame above it;
+            the ratio was never exactly 1.0 (Catmull-Rom at a sweeping fractional phase = a mild,
+            time-varying low-pass); excess drained at ≤ 2 % (60 ms took ~3 s, bigger backlogs
+            ended in unfaded frame drops). Change: target = p95 + margin in samples (≥ 1 frame;
+            frames only for start/trim), playout aims 1 ms over it; ratio exactly 1.0 within
+            ±0.25/1 ms (hysteresis), the first unity pull lands the read position on a whole
+            sample, then output is bit-exact; ≥ 20 ms over target → NetEq-style accelerate: cut one
+            pitch period (2.5–15 ms lag, 4 kHz coarse + full-rate search over a fixed 15 ms window)
+            per callback when normalised correlation ≥ 0.9, any lag when quiet (< −50 dBFS), never
+            on noise/music; stops 2 ms over target. Start at 20 ms, not 5: cutting the +10 ms a
+            lost frame's underrun hold adds made the next loss underrun again (5 % loss: conceal
+            5.6 → 6.8 %). Test `test_playout_sim` (JB + controller + resampler in virtual time,
+            seeded exponential jitter, 8 seeds × 20 s, legacy mode = old control on the same
+            traces): mean latency LAN 27.7 → 24.2 ms, p95-8 ms jitter 40.9 → 37.8, p95-15 ms
+            46.5 → 44.8, ±300 ppm skew 32.1 → 31.0 / 30.1; concealment +0.0–0.14 points (p95-8:
+            0.25 → 0.37 %, p95-15: 1.09 → 1.23 %, 5 % loss: 5.47 → 5.75 %); ratio == 1.0 on 0 → 77 %
+            of LAN callbacks; 60 ms stall drained (latency within 5 ms of settled) 2.7 s → 0.25 s;
+            150 ms stall 29 → 0 hard drops (its ~2 s recovery is the 2 s jitter window the burst
+            inflates, same before). `test_time_stretch`: period-exact cut is lossless, voiced pulse
+            train keeps pitch with no step above the input's, noise and an inharmonic chord are
+            left alone. Not done: peak-hold target (adds delay); preemptive expand. **Open:** cuts
+            come after the APM render tap, so the AEC reference runs ahead by each cut (AEC is
+            off); listening test on real speech/music still to do.
 - [x] **4 Camera video** — 1080p60 HEVC VA-API; pattern capture→decoded 12–13 ms. Camera path
       ≈ 52 ms of which ~26 ms camera/USB and ~13.5 ms CPU MJPEG decode.
 - [~] **5 Loss resilience** — done: NACK (sender keeps 1 s history; receiver retries ×3 spaced by

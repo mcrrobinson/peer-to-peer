@@ -79,6 +79,69 @@ private slots:
         QVERIFY2(worst < maxSlope * 1.1, qPrintable(QString("%1 vs %2").arg(worst).arg(maxSlope)));
     }
 
+    void unityAfterCorrectionIsBitExact()
+    {
+        // After a stretch of drift correction the read position is
+        // fractional. The first pull at exactly 1.0 lands it on a whole
+        // sample; from then on output is the input, bit for bit (no
+        // interpolation low-pass).
+        DriftResampler r;
+        auto in = sine(48000, 5000);
+        r.push(in.data(), int(in.size()));
+        int16_t out[480];
+        for (int p = 0; p < 10; ++p) r.pull(out, 480, 1.0137);
+        r.pull(out, 480, 1.0); // landing pull
+        const double start = double(in.size()) - r.buffered();
+        QCOMPARE(start, std::floor(start));
+        for (int p = 0; p < 20; ++p) {
+            QVERIFY(r.size() >= r.required(480, 1.0));
+            r.pull(out, 480, 1.0);
+            for (int i = 0; i < 480; ++i) QCOMPARE(out[i], in[size_t(start) + size_t(p * 480 + i)]);
+        }
+    }
+
+    void landingIsSmooth()
+    {
+        // The landing pull changes the rate by < 1 sample per 480: no click.
+        DriftResampler r;
+        auto in = sine(48000, 500);
+        r.push(in.data(), int(in.size()));
+        std::vector<int16_t> out;
+        int16_t blk[480];
+        for (int p = 0; p < 30; ++p) {
+            r.pull(blk, 480, p < 10 ? 0.9871 : 1.0);
+            out.insert(out.end(), blk, blk + 480);
+        }
+        const double maxSlope = 10000.0 * 2.0 * std::numbers::pi * 500.0 / 48000.0;
+        int worst = 0;
+        for (size_t i = 1; i < out.size(); ++i) worst = std::max(worst, std::abs(int(out[i]) - int(out[i - 1])));
+        QVERIFY2(worst < maxSlope * 1.05, qPrintable(QString("%1 vs %2").arg(worst).arg(maxSlope)));
+    }
+
+    void accelerateCutsOnlyUnplayedAudio()
+    {
+        // 200 Hz (240-sample period): cutting whole periods out of the
+        // untouched tail keeps the output a continuous sine, and the
+        // buffered level drops by exactly what was cut.
+        DriftResampler r;
+        auto in = sine(4800, 200);
+        r.push(in.data(), int(in.size()));
+        int16_t out[480];
+        r.pull(out, 480, 1.0);
+        const double before = r.buffered();
+        QVERIFY(r.editable() > 0 && r.editable() <= int(before));
+        const auto cut = r.accelerate(720);
+        QVERIFY(cut.removed > 0);
+        QCOMPARE(cut.removed % 240, 0);
+        QCOMPARE(r.buffered(), before - cut.removed);
+        // The continuation is the sine with whole periods skipped, i.e. the
+        // same values as without the cut (to within interpolation rounding).
+        for (int p = 1; p < 6; ++p) {
+            r.pull(out, 480, 1.0);
+            for (int i = 0; i < 480; ++i) QVERIFY(std::abs(int(out[i]) - int(in[size_t(p * 480 + i)])) <= 1);
+        }
+    }
+
     void bufferedAccounting()
     {
         DriftResampler r;

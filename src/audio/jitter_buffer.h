@@ -72,6 +72,10 @@ public:
     void insert(EncodedFrame f);
     Result pull();
 
+    // Target depth: p95 jitter + margin (in samples, at least
+    // minTargetFrames) plus the late-arrival boost. targetFrames() rounds it
+    // up for the frame-granular start and trim decisions.
+    int targetSamples() const;
     int targetFrames() const;
     int levelFrames() const;
     double jitterP95Ms() const { return jitterP95Us_ / 1000.0; }
@@ -90,7 +94,7 @@ private:
 
     std::deque<int64_t> transits_;
     int64_t jitterP95Us_ = 0;
-    int baseTarget_ = 1;
+    int baseTargetSamples_ = 480;
     int boost_ = 0;
     int pullsSinceUnderrun_ = 0;
     int excessPulls_ = 0;

@@ -119,6 +119,22 @@ private slots:
             jb.insert(frame(s, s * kFrameUs + (s % 4 == 0 ? 35'000 : 0)));
         QVERIFY2(jb.jitterP95Ms() > 30, qPrintable(QString::number(jb.jitterP95Ms())));
         QCOMPARE(jb.targetFrames(), 4); // ceil((35 + 2) / 10)
+        QCOMPARE(jb.targetSamples(), 1776); // (35 + 2) ms, not rounded up
+    }
+
+    void subFrameTargetIsNotRoundedUp()
+    {
+        // p95 9 ms + 2 ms margin: the playout level aims at 11 ms; only the
+        // frame-granular start/trim logic rounds that to 2 frames.
+        JitterBuffer jb;
+        for (uint32_t s = 0; s < 200; ++s)
+            jb.insert(frame(s, s * kFrameUs + (s % 4 == 0 ? 9'000 : 0)));
+        QCOMPARE(jb.targetSamples(), 528);
+        QCOMPARE(jb.targetFrames(), 2);
+        // ...and never below one frame.
+        JitterBuffer quiet;
+        for (uint32_t s = 0; s < 50; ++s) quiet.insert(frame(s, s * kFrameUs));
+        QCOMPARE(quiet.targetSamples(), 480);
     }
 
     void excessDepthIsTrimmed()
