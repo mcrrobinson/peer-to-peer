@@ -333,6 +333,9 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
         // Don't stack frames behind a backed-up pacer: skip this one.
         skipQueueUs_ = 1'500'000 / fps;
         if (transport_.pacerQueueUs() > 1'500'000 / fps) {
+            // An idle screen won't send this picture again by itself for a
+            // while. (source_ is safe here: stop() waits for callbacks.)
+            if (source_) source_->frameSkipped();
             std::lock_guard l(statsMutex_);
             ++st_.framesSkipped;
             return;

@@ -53,6 +53,10 @@ public:
     // Deliver the current picture again soon even if nothing changed (a
     // screen that only produces frames on damage; keyframe requests).
     virtual void requestFrame() {}
+    // From inside the callback: the consumer couldn't take that frame (the
+    // sender is backed up). A screen source offers the picture again soon
+    // rather than leaving it until its next idle repeat.
+    virtual void frameSkipped() {}
 };
 
 // Black / white frames that switch at random 0.5-0.9 s intervals, for the

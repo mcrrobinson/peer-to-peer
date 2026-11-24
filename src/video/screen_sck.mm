@@ -4,9 +4,11 @@
 // display is captured directly (needs the permission). Frames are 420v
 // BT.709 CVPixelBuffers, scaled to fit on the GPU by ScreenCaptureKit and
 // kept there (cv_image.h). An idle screen sends nothing: the last picture
-// is repeated about once a second and on request, like the PipeWire source.
+// is repeated soon after a change, then about once a second, and on request
+// (screen_repeat_policy.h); one the sender skipped is offered again.
 #include "core/clock.h"
 #include "video/cv_image.h"
+#include "video/screen_repeat_policy.h"
 #include "video/video_source.h"
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -35,8 +37,6 @@ class SckScreenSource;
 namespace p2p::video {
 
 namespace {
-constexpr int64_t kIdleRepeatUs = 1'000'000;
-
 double hostNowSec() { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())); }
 
 double machToSec(uint64_t t)
@@ -70,11 +70,14 @@ public:
         frames_ = dispatch_queue_create("p2p.screen.frames", DISPATCH_QUEUE_SERIAL);
         capture_ = [P2PScreenCapture new];
         capture_->owner = this;
-        // Idle repeats and requestFrame() run on the frames queue, so the
-        // callback never runs twice at once.
+        // Repeats and requestFrame() run on the frames queue, so the
+        // callback never runs twice at once. The timer is armed for the
+        // policy's next repeat after each delivery.
+        RepeatSchedule sched;
+        sched.skipRetryUs = std::max<int64_t>(20'000, 1'500'000 / std::max(1, cfg_.maxFps));
+        policy_ = RepeatPolicy(sched);
         timer_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, frames_);
-        dispatch_source_set_timer(timer_, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 100 * NSEC_PER_MSEC,
-                                  10 * NSEC_PER_MSEC);
+        dispatch_source_set_timer(timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         SckScreenSource* self = this;
         dispatch_source_set_event_handler(timer_, ^{ self->repeatIfIdle(false); });
         dispatch_resume(timer_);
@@ -142,6 +145,7 @@ public:
         SckScreenSource* self = this;
         dispatch_async(frames_, ^{ self->repeatIfIdle(true); });
     }
+    void frameSkipped() override { policy_.skipped(); } // frames queue, inside cb_
 
     // ---- from P2PScreenCapture (owner checked under its mutex) ----
     void picked(SCContentFilter* filter) { open(filter); }
@@ -178,20 +182,40 @@ public:
             height_ = f->height;
         }
         last_ = f;
-        lastDeliveredUs_ = now;
+        lastCaptureUs_ = f->captureUs;
+        policy_.delivered(now, true);
         if (running_) cb_(std::move(f));
+        armTimer();
     }
 
 private:
     void repeatIfIdle(bool now) // frames queue
     {
-        if (!running_ || !last_ || (!now && nowUs() - lastDeliveredUs_ < kIdleRepeatUs)) return;
+        if (!running_ || !last_) return;
+        const int64_t t = nowUs();
+        if (!now && !policy_.due(t)) {
+            armTimer();
+            return;
+        }
         auto f = std::make_shared<VideoFrame>(*last_); // same CVPixelBuffer
-        f->captureUs = nowUs();
+        // A frame the sender skipped goes out again late, not new: it keeps
+        // its capture time, so the stats see the wait.
+        f->captureUs = policy_.skipPending() ? lastCaptureUs_ : t;
+        lastCaptureUs_ = f->captureUs;
         f->repeated = true;
         f->id = frameNo_++;
-        lastDeliveredUs_ = f->captureUs;
+        policy_.delivered(t, false);
         cb_(std::move(f));
+        armTimer();
+    }
+
+    void armTimer() // frames queue
+    {
+        if (!running_ || !timer_) return;
+        const int64_t due = policy_.nextDueUs();
+        const dispatch_time_t at = due == INT64_MAX ? DISPATCH_TIME_FOREVER
+                                 : dispatch_time(DISPATCH_TIME_NOW, std::max<int64_t>(0, due - nowUs()) * 1000);
+        dispatch_source_set_timer(timer_, at, DISPATCH_TIME_FOREVER, 2 * NSEC_PER_MSEC);
     }
 
     void startPicker()
@@ -306,7 +330,8 @@ private:
     int width_ = 0, height_ = 0;
     // Frames queue only:
     std::shared_ptr<VideoFrame> last_;
-    int64_t lastDeliveredUs_ = 0;
+    RepeatPolicy policy_;
+    int64_t lastCaptureUs_ = 0; // of the last frame delivered
     uint32_t frameNo_ = 0;
 };
 
