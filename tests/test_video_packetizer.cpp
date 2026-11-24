@@ -3,6 +3,7 @@
 #include <QTest>
 
 #include <algorithm>
+#include <limits>
 #include <random>
 
 using namespace p2p::video;
@@ -21,11 +22,13 @@ std::vector<uint8_t> payload(size_t n, uint8_t seed)
 }
 
 std::vector<Frag> split(uint32_t id, const std::vector<uint8_t>& data, bool key, size_t mtu = 1400,
-                        double fecRate = 0, int fecBlock = 32, uint8_t refBack = 1)
+                        double fecRate = 0, int fecBlock = 32, int refBack = 1)
 {
     std::vector<Frag> out;
     PacketizeOptions opt;
-    opt.refBack = refBack;
+    // Saturated to the field, as the sender does.
+    using RefBack = decltype(opt.refBack);
+    opt.refBack = RefBack(std::clamp<int>(refBack, 0, std::numeric_limits<RefBack>::max()));
     opt.fecRate = fecRate;
     opt.fecBlockSize = fecBlock;
     packetizeFrame(
@@ -60,7 +63,7 @@ private slots:
     {
         FragmentHeader h{0xdeadbeef, 3, 9, 123456789012, FragmentHeader::kKeyframe, 2, 1920, 1080};
         h.encodeDelay10Us = 4321;
-        h.refBack = 7;
+        h.refBack = 300;
         uint8_t b[FragmentHeader::kSize];
         h.write(b);
         auto r = FragmentHeader::read(b, sizeof(b));
@@ -234,6 +237,53 @@ private slots:
         QCOMPARE(out.size(), size_t(1));
         QCOMPARE(out[0].id, 5u);
         QCOMPARE(a.stats().framesLost, 3u);
+    }
+
+    // A long outage (300 frames, 5 s at 60 fps): the sender refreshes from
+    // the last frame we decoded before it, 300 frames back. Decoding must
+    // resume there, not wait for a keyframe after the Recover tries.
+    void resumesFromRecoveryFrameFarBack()
+    {
+        FrameAssembler a;
+        feed(a, split(1, payload(100, 1), true, 1400, 0, 32, 0));
+        for (uint32_t id = 2; id <= 100; ++id) feed(a, split(id, payload(100, uint8_t(id)), false));
+        QCOMPARE(a.poll(0).size(), size_t(100));
+        feed(a, split(101 + 299, payload(100, 9), false), 1000); // 101..399 never arrive; 400 from 399
+        a.poll(1000);
+        QVERIFY(a.poll(1'000'000).empty());
+        QVERIFY(a.needKeyframe());
+        QCOMPARE(*a.lastReleased(), 100u);
+        feed(a, split(401, payload(100, 4), false, 1400, 0, 32, 401 - 100), 1'000'000);
+        feed(a, split(402, payload(100, 5), false), 1'000'000);
+        const auto out = a.poll(1'000'000);
+        qInfo("refresh from 301 back: %zu frames resumed", out.size());
+        QCOMPARE(out.size(), size_t(2));
+        QCOMPARE(out[0].id, 401u);
+        QCOMPARE(out[0].refBack, 301);
+    }
+
+    // The refresh's reference is checked against what we released: after
+    // an earlier gap, a frame predicting from inside that gap is refused
+    // even far back (a saturated reference used to land elsewhere).
+    void refusesFarRecoveryFromLostFrame()
+    {
+        FrameAssembler a;
+        feed(a, split(1, payload(100, 1), true, 1400, 0, 32, 0));
+        for (uint32_t id = 2; id <= 50; ++id) feed(a, split(id, payload(100, uint8_t(id)), false));
+        // 51..59 lost; 60 refreshes from 50.
+        for (uint32_t id = 60; id <= 400; ++id)
+            feed(a, split(id, payload(100, uint8_t(id)), false, 1400, 0, 32, id == 60 ? 10 : 1));
+        QCOMPARE(a.poll(0).size(), size_t(50 + 341));
+        feed(a, split(402, payload(100, 9), false), 1000); // 401 lost
+        a.poll(1000);
+        QVERIFY(a.poll(1'000'000).empty());
+        QVERIFY(a.needKeyframe());
+        feed(a, split(403, payload(100, 3), false, 1400, 0, 32, 403 - 55), 1'000'000); // from 55: never had it
+        QVERIFY(a.poll(1'000'000).empty());
+        feed(a, split(404, payload(100, 4), false, 1400, 0, 32, 404 - 300), 1'000'000); // from 300
+        const auto out = a.poll(1'000'000);
+        QCOMPARE(out.size(), size_t(1));
+        QCOMPARE(out[0].id, 404u);
     }
 
     void lateFragmentsIgnored()

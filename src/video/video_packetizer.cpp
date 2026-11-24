@@ -39,7 +39,7 @@ void FragmentHeader::write(uint8_t* p) const
     p[22] = fecParity;
     p[23] = fecBlock;
     putU16(p + 24, encodeDelay10Us);
-    p[26] = refBack;
+    putU16(p + 26, refBack);
 }
 
 std::optional<FragmentHeader> FragmentHeader::read(const uint8_t* p, size_t len)
@@ -57,7 +57,7 @@ std::optional<FragmentHeader> FragmentHeader::read(const uint8_t* p, size_t len)
     h.fecParity = p[22];
     h.fecBlock = p[23];
     h.encodeDelay10Us = getU16(p + 24);
-    h.refBack = p[26];
+    h.refBack = getU16(p + 26);
     if (h.count == 0) return std::nullopt;
     if (h.fecParity == 0) {
         if (h.index >= h.count) return std::nullopt;
@@ -320,18 +320,17 @@ void FrameAssembler::dropBefore(uint32_t id)
 
 bool FrameAssembler::released(uint32_t id) const
 {
-    return std::find(released_.begin(), released_.end(), id) != released_.end();
+    return released_[id % kReleasedHistory] == int64_t(id);
 }
 
-bool FrameAssembler::startsDecodable(uint32_t id, bool keyframe, uint8_t refBack) const
+bool FrameAssembler::startsDecodable(uint32_t id, bool keyframe, uint16_t refBack) const
 {
     return keyframe || (refBack && released(id - refBack));
 }
 
 std::optional<uint32_t> FrameAssembler::lastReleased() const
 {
-    if (released_.empty()) return std::nullopt;
-    return released_.back();
+    return lastReleased_;
 }
 
 std::vector<AssembledFrame> FrameAssembler::poll(int64_t nowUs)
@@ -352,8 +351,8 @@ std::vector<AssembledFrame> FrameAssembler::poll(int64_t nowUs)
         }
 
         if (auto it = ready_.find(nextId_); it != ready_.end()) {
-            released_.push_back(nextId_);
-            if (released_.size() > kReleasedHistory) released_.pop_front();
+            released_[nextId_ % kReleasedHistory] = int64_t(nextId_);
+            lastReleased_ = nextId_;
             out.push_back(std::move(it->second));
             ready_.erase(it);
             ++nextId_;
