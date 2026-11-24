@@ -403,6 +403,25 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
             certificate keeps them (README). Not done: `macdeployqt` (the bundle uses Homebrew's Qt
             in place — fine on this machine, not distributable), hardened runtime / notarisation
             (needs a Developer ID), local-network prompt with discovery on (untested).
+      - [x] VT real timestamps (2026-11-24). VT's rate control budgets per unit of PTS; PTS was
+            `seq / cfg.fps`, so any source slower than the session rate under-spent by the fps ratio
+            (and the old session also dropped ~half the frames), and a faster one overshot (a screen
+            share restarted text→motion at the same size kept the 30 fps session and the 10-fps
+            text ladder: 60 fps in → 2× the rung). Now PTS steps by the real capture interval
+            (skipped frames included), clamped to 1–100 ms (frames below 10 fps get 100 ms of the
+            target: unclamped, VT spends a frame's whole gap up to ~0.4 s — 83 kB frames at 3 fps,
+            2 Mbps, ⅓ s of link each; at 1 s gaps it falls back by itself); no capture time →
+            nominal step. `VideoSendStream` rebuilds ladder + encoder when the screen mode or source
+            fps changes, not only the size. `test_vt_encoder::sparseInputKeepsRate` (720p, 2 Mbps,
+            virtual timestamps, last 3 s of 6) before → after, % of expected: 60 fps fed 15: 24% (23/45
+            frames out) → 99% (45/45); 30 fed 15: 49 → 99; 30 fed 60: 198 → 100; 60 fed 10–30: 25 →
+            97; 60 fed 3–10: 18 → 104 (expected = clamped gaps); 30 fed 30: 98 → 100.
+            `sparseFramesStayBounded` (3 fps): avg 21 kB, max 26 kB (100 ms = 25 kB; with a 1 s clamp
+            78 / 85 kB). Not done: ExpectedFrameRate EWMA, SCK `fps()` = delivered rate, dropped
+            frames in Stats (rate already within 3% without them). Mode reset not covered by a test
+            (`test_call`'s screen is a pattern source, no mode). 11/11 suites; under load (avg 30–45)
+            `test_call`'s `congestionControlStaysOutOfTheWayOnLan` (NACKs) / `screenShare…` (pattern
+            order after restart) / bottleneck fail ~3 in 5 runs on main and on this branch alike.
 
 Also outstanding: active A/V sync (latencies are reported only); the AV1 software encoder bug below.
 
