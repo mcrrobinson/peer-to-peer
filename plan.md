@@ -98,6 +98,30 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       default after a listening test: LBRR (default) vs DRED (`--audio-fec dred`; at 48 kbps /
       10 ms LBRR starves DRED's budget; 64 kbps allows both with ~30 ms DRED); (c) validate NACK/FEC
       under real delay with `netem.sh on wan` (needs sudo).
+      Sender-side repair (2026-11-24): a wholly lost frame (at low rungs most frames are 1–2
+      packets) was NACKed only once the next frame arrived (+1 frame interval). Now video packets
+      carry a tag (frame id, index) through the transport; the controller reports a tagged packet
+      lost once a packet sent ≥ clamp(srtt/8, 1, 5 ms) after it (or one that arrived that long
+      before the report) is acked, or by the 3-packet rule, and the stream resends it from
+      `SendHistory` (`send_history.cpp`, was the NACK history). The early verdict only drives
+      resends; the rate still sees the 3-packet rule alone (`spuriousRepairs` counts late
+      arrivals). Per-frame RS: resent only once a block's losses (data + parity) exceed its parity.
+      Dedupe: a NACK < 1 srtt after a resend is dropped (sent before that copy could arrive); a
+      reported loss resends only if it was the newest copy; ≤ 3 repairs per fragment. The receiver
+      sends feedback early (≥ 1 ms after the last) on a packet-number gap (the peer's own feedback
+      packets don't count as gaps). Not done from the proposal: a u16 per-stream sequence number
+      (the receiver would see the gap at that stream's next packet, i.e. the next frame, which the
+      frame id already shows) and a tail-loss timer (audio sends every 10 ms all call long).
+      `test_loss_repair` (virtual time: real CC, feedback, history, packetizer, assembler; 2% loss
+      hashed so both modes lose the same originals; NACK only → repair): 30 fps 1-packet frames,
+      20 ms each way, 3 seeds: repaired frames avg 96–98 → 72–73 ms, p95 97 → 74–84; 60 fps 82 →
+      72; 40 ms each way 157 → 132; 8-packet frames 63.8 → 63.7 (holes were NACKed fast already),
+      same resends; 8+1 RS: resends 19 → 19; 0 duplicates, same CC losses, 0 frames lost.
+      test_call `videoRepairsLossUnderDelay` (~280 kbps, 20 ms one way, 2%, FEC off, 5 runs each,
+      same sitting): repaired frames avg 69/79/77/81/88 → 58/60/65/58/65 ms (all frames 31–44 ms),
+      0 lost. Under heavy machine load (other builds) `congestionControlStaysOutOfTheWayOnLan`
+      (NACKs with no loss) and `screenShareStartsStopsAndRestarts` (pattern out of order after
+      the restart) fail — main fails both the same way at the same load.
 - [x] **6 Congestion control** — design above. Results (pattern 720p30, max 8 Mbps, loopback):
       no limit → stays at max, no pacing, no switches, capture→decoded ~8 ms; `--sim-rate 3000
       --sim-delay 10` → settles at the 1.9 Mbps 720p rung (probes 2.7, backs off), p95 64 ms;

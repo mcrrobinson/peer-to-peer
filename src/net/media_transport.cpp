@@ -28,8 +28,6 @@ constexpr uint8_t kDscpEf = 0xB8;
 constexpr uint8_t kEct1 = 1;
 constexpr uint8_t kCe = 3;
 constexpr size_t kIpUdpOverhead = 28;
-constexpr int64_t kFeedbackIntervalUs = 10'000;
-constexpr size_t kFeedbackEarlyPackets = 200;
 constexpr int64_t kPacerBurstUs = 1'000; // credit a late pacer may catch up on
 constexpr int64_t kPacerMaxAgeUs = 200'000;
 
@@ -174,6 +172,11 @@ void MediaTransport::setFeedbackHandler(uint8_t streamId, Handler h)
     feedbackHandlers_[streamId] = std::move(h);
 }
 
+void MediaTransport::setLossHandler(uint8_t streamId, LossHandler h)
+{
+    lossHandlers_[streamId] = std::move(h);
+}
+
 void MediaTransport::setCongestionControl(const cc::CongestionController::Config& cfg, bool enabled)
 {
     std::lock_guard l(ccMutex_);
@@ -206,19 +209,20 @@ bool MediaTransport::send(uint8_t type, uint8_t streamId, const uint8_t* payload
     return transmit(type, streamId, payload, len);
 }
 
-bool MediaTransport::sendPaced(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len)
+bool MediaTransport::sendPaced(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len, uint64_t tag)
 {
     if (len > kMaxPayload) return false;
-    if (!ccEnabled_) return transmit(type, streamId, payload, len);
+    if (!ccEnabled_) return transmit(type, streamId, payload, len, tag);
     {
         std::unique_lock l(pacerMutex_);
         // Keep order: once something is queued, everything queues behind it.
         if (pacerQueue_.empty() && pacingBps_.load(std::memory_order_relaxed) == 0) {
             l.unlock();
-            return transmit(type, streamId, payload, len);
+            return transmit(type, streamId, payload, len, tag);
         }
         Queued& q = pacerQueue_.emplace_back();
         q.queuedUs = nowUs();
+        q.tag = tag;
         q.type = type;
         q.stream = streamId;
         q.len = uint16_t(len);
@@ -252,7 +256,7 @@ void MediaTransport::pacerLoop()
             pacerNextUs_ = std::max(pacerNextUs_, now - kPacerBurstUs) +
                            int64_t(double(q.len + kHeaderSize + kTagSize + kIpUdpOverhead) * 8e6 / double(rate));
         }
-        transmit(q.type, q.stream, q.data, q.len);
+        transmit(q.type, q.stream, q.data, q.len, q.tag);
     }
 }
 
@@ -264,7 +268,7 @@ int64_t MediaTransport::pacerQueueUs() const
     return int64_t(double(pacerBytes_) * 8e6 / double(rate));
 }
 
-bool MediaTransport::transmit(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len)
+bool MediaTransport::transmit(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len, uint64_t tag)
 {
     if (fd_ < 0 || remoteLen_ == 0 || len > kMaxPayload) return false;
 
@@ -284,7 +288,7 @@ bool MediaTransport::transmit(uint8_t type, uint8_t streamId, const uint8_t* pay
 
     if (type == kMedia) {
         std::lock_guard l(ccMutex_);
-        cc_.onPacketSent(pn, nowUs(), total + kIpUdpOverhead, streamId);
+        cc_.onPacketSent(pn, nowUs(), total + kIpUdpOverhead, streamId, lossHandlers_[streamId] ? tag : 0);
     }
 
     if (simLoss_ > 0 && simulateDrop()) {
@@ -377,8 +381,7 @@ void MediaTransport::refreshPacing(int64_t now)
 
 void MediaTransport::maybeSendFeedback(int64_t now)
 {
-    if (!feedback_.hasNew()) return;
-    if (now - lastFeedbackUs_ < kFeedbackIntervalUs && feedback_.newCount() < kFeedbackEarlyPackets) return;
+    if (!feedback_.due(now, lastFeedbackUs_)) return;
     auto fb = feedback_.build(now, cc::TransportFeedback::maxEntries(kMaxPayload));
     lastFeedbackUs_ = now;
     if (!fb) return;
@@ -411,10 +414,11 @@ void MediaTransport::recvLoop()
     uint8_t plain[2048];
     alignas(cmsghdr) unsigned char cbuf[256];
     pollfd pfd{fd_, POLLIN, 0};
+    std::vector<cc::CongestionController::Repair> repairs;
     while (running_.load(std::memory_order_relaxed)) {
         int timeoutMs = 50;
         if (feedback_.hasNew())
-            timeoutMs = int(std::clamp<int64_t>((lastFeedbackUs_ + kFeedbackIntervalUs - nowUs() + 999) / 1000, 0, 50));
+            timeoutMs = int(std::clamp<int64_t>((feedback_.nextDueUs(lastFeedbackUs_) - nowUs() + 999) / 1000, 0, 50));
         if (::poll(&pfd, 1, timeoutMs) <= 0) {
             maybeSendFeedback(nowUs());
             continue;
@@ -468,10 +472,17 @@ void MediaTransport::recvLoop()
             const uint8_t stream = pkt[1];
             if (type == kTransportFeedback) {
                 st_.feedbackReceived.fetch_add(1, std::memory_order_relaxed);
+                feedback_.onUnreported(pn);
                 if (auto fb = cc::TransportFeedback::parse(plain, size_t(plen))) {
-                    std::lock_guard l(ccMutex_);
-                    cc_.onFeedback(*fb, arrival);
-                    refreshPacing(arrival);
+                    repairs.clear();
+                    {
+                        std::lock_guard l(ccMutex_);
+                        cc_.onFeedback(*fb, arrival, &repairs);
+                        refreshPacing(arrival);
+                    }
+                    // Outside the lock: the handlers resend (and read stats).
+                    for (const auto& r : repairs)
+                        if (lossHandlers_[r.stream]) lossHandlers_[r.stream](r.tag, r.sendUs);
                 }
                 continue;
             }

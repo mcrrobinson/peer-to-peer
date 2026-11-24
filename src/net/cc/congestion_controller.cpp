@@ -17,6 +17,8 @@ constexpr int64_t kPacingHoldUs = 10'000'000;
 constexpr int64_t kNearCongestionUs = 20'000'000;
 constexpr double kCeGain = 1.0 / 16.0;
 constexpr int kEcnCe = 3;
+constexpr int64_t kRepairWindowMinUs = 1'000;
+constexpr int64_t kRepairWindowMaxUs = 5'000;
 } // namespace
 
 CongestionController::CongestionController(Config cfg) : cfg_(cfg), log_(kLog)
@@ -32,10 +34,10 @@ CongestionController::Sent* CongestionController::lookup(uint64_t pn)
     return s.pn == pn ? &s : nullptr;
 }
 
-void CongestionController::onPacketSent(uint64_t pn, int64_t nowUs, size_t bytes, uint8_t stream)
+void CongestionController::onPacketSent(uint64_t pn, int64_t nowUs, size_t bytes, uint8_t stream, uint64_t tag)
 {
     auto& s = log_[pn % kLog];
-    s = {pn, nowUs, uint32_t(bytes), false, false};
+    s = {pn, nowUs, tag, uint32_t(bytes), stream, false, false, false};
     highestSent_ = std::max(highestSent_, pn);
 
     if (stream < kStreams) {
@@ -69,7 +71,12 @@ void CongestionController::updateBase(int64_t nowUs, int64_t owd)
     haveBase_ = true;
 }
 
-void CongestionController::onFeedback(const TransportFeedback& fb, int64_t nowUs)
+int64_t CongestionController::repairWindowUs() const
+{
+    return std::clamp<int64_t>(srtt_ / 8, kRepairWindowMinUs, kRepairWindowMaxUs);
+}
+
+void CongestionController::onFeedback(const TransportFeedback& fb, int64_t nowUs, std::vector<Repair>* repairs)
 {
     ++st_.reports;
     uint64_t newAcked = 0, newCe = 0, newLost = 0;
@@ -87,6 +94,7 @@ void CongestionController::onFeedback(const TransportFeedback& fb, int64_t nowUs
             if (st_.lost) --st_.lost;
             if (windowLost_) --windowLost_;
         }
+        if (s->repairReported) ++st_.spuriousRepairs;
         s->acked = true;
         ++newAcked;
         ++windowAcked_;
@@ -125,6 +133,26 @@ void CongestionController::onFeedback(const TransportFeedback& fb, int64_t nowUs
     }
     st_.lost += newLost;
     windowLost_ += newLost;
+
+    // Repair: report tagged packets as soon as they look lost. Besides the
+    // 3-packet rule, a missing packet counts once a packet sent at least the
+    // reorder window after it arrived, or the newest arrival is that old by
+    // the report time (paths rarely reorder by more than a few ms). Waiting
+    // for three newer packets can take tens of ms when only audio follows.
+    if (repairs && newest) {
+        const int64_t window = repairWindowUs();
+        const bool newestOld = fb.reportUs - newestArrival >= window;
+        for (const auto& e : fb.entries) {
+            if (e.received) continue;
+            Sent* s = lookup(e.pn);
+            if (!s || s->acked || s->repairReported || s->tag == 0) continue;
+            const bool early = e.pn < newest->pn && (newestOld || newest->sendUs - s->sendUs >= window);
+            if (!s->lost && !early) continue;
+            s->repairReported = true;
+            ++st_.repairs;
+            repairs->push_back({s->stream, s->tag, s->sendUs});
+        }
+    }
 
     // Queue delay: minimum of the per-report minima over the last 50 ms.
     if (haveBase_ && reportMinOwd != std::numeric_limits<int64_t>::max()) {

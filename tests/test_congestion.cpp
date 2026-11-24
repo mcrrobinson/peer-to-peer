@@ -223,6 +223,90 @@ private slots:
         QCOMPARE(s.acked, 20u);
     }
 
+    void repairVerdictComesEarlyAndStaysOutOfTheRate()
+    {
+        // A one-packet video frame (pn 1) lost, then only audio: pn 2 sent
+        // 10 ms later. The 3-packet rule would wait for pn 4; the repair
+        // verdict comes with the first report that has pn 2.
+        CongestionController cc;
+        cc.onPacketSent(1, 1'000'000, 1200, 1, 0xabc);
+        cc.onPacketSent(2, 1'010'000, 150, 0);
+        TransportFeedback fb;
+        fb.reportUs = 9'000'000;
+        fb.basePn = 1;
+        fb.entries.push_back({1, false, 0, 0});
+        fb.entries.push_back({2, true, 1, 9'000'000});
+        std::vector<CongestionController::Repair> repairs;
+        cc.onFeedback(fb, 1'012'000, &repairs);
+        QCOMPARE(repairs.size(), size_t(1));
+        QCOMPARE(repairs[0].tag, uint64_t(0xabc));
+        QCOMPARE(repairs[0].stream, uint8_t(1));
+        QCOMPARE(repairs[0].sendUs, int64_t(1'000'000));
+        auto s = cc.stats(1'012'000);
+        QCOMPARE(s.lost, 0u); // not a loss for the rate (yet)
+        QCOMPARE(s.repairs, 1u);
+        // Reported once only, also when the 3-packet rule catches up.
+        repairs.clear();
+        for (uint64_t pn = 3; pn <= 6; ++pn) {
+            cc.onPacketSent(pn, 1'010'000 + int64_t(pn) * 10'000, 150, 0);
+            fb.entries.push_back({pn, true, 1, 9'000'000});
+        }
+        cc.onFeedback(fb, 1'080'000, &repairs);
+        QVERIFY(repairs.empty());
+        QCOMPARE(cc.stats(1'080'000).lost, 1u);
+    }
+
+    void repairVerdictToleratesReorderingInsideABurst()
+    {
+        // pn 1 and 2 leave together; 2 arrives, 1 not yet: within the
+        // reorder window that's not a loss. Untagged packets are never reported.
+        CongestionController cc;
+        cc.onPacketSent(1, 1'000'000, 1200, 1, 7);
+        cc.onPacketSent(2, 1'000'010, 1200, 1, 8);
+        cc.onPacketSent(3, 1'000'020, 1200, 1);
+        TransportFeedback fb;
+        fb.reportUs = 9'000'100;
+        fb.basePn = 1;
+        fb.entries.push_back({1, false, 0, 0});
+        fb.entries.push_back({2, true, 1, 9'000'000});
+        std::vector<CongestionController::Repair> repairs;
+        cc.onFeedback(fb, 1'001'000, &repairs);
+        QVERIFY(repairs.empty());
+        // Still missing in the next report, a reorder window after pn 2 arrived: lost.
+        fb.reportUs = 9'000'000 + cc.repairWindowUs();
+        fb.entries.push_back({3, true, 1, 9'000'000});
+        cc.onFeedback(fb, 1'012'000, &repairs);
+        QCOMPARE(repairs.size(), size_t(1));
+        QCOMPARE(repairs[0].tag, uint64_t(7));
+        // It arrives after all: counted as spurious.
+        fb.entries[0] = {1, true, 1, 9'001'000};
+        cc.onFeedback(fb, 1'013'000, &repairs);
+        QCOMPARE(cc.stats(1'013'000).spuriousRepairs, 1u);
+        QCOMPARE(cc.stats(1'013'000).lost, 0u);
+    }
+
+    void feedbackComesEarlyOnAGap()
+    {
+        FeedbackBuilder b;
+        b.onPacket(1, 1'000'000, 1);
+        QVERIFY(b.due(1'000'000, 0));
+        QVERIFY(b.build(1'000'000, 100));
+        b.onPacket(2, 1'001'000, 1);
+        QVERIFY(!b.gapSeen());
+        QVERIFY(!b.due(1'002'000, 1'000'000)); // no gap: every 10 ms
+        QVERIFY(b.due(1'010'000, 1'000'000));
+        // The peer's own feedback (never reported) is not a gap.
+        b.onUnreported(3);
+        b.onPacket(4, 1'003'000, 1);
+        QVERIFY(!b.gapSeen());
+        b.onPacket(6, 1'004'000, 1); // 5 missing
+        QVERIFY(b.gapSeen());
+        QVERIFY(!b.due(1'000'500, 1'000'000)); // still >= 1 ms apart
+        QVERIFY(b.due(1'004'000, 1'000'000));
+        QVERIFY(b.build(1'004'000, 100));
+        QVERIFY(!b.gapSeen());
+    }
+
     void convergesToBottleneck()
     {
         LinkSim::Config c;

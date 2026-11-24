@@ -22,10 +22,7 @@ constexpr int64_t kPliIntervalUs = 100'000;
 constexpr int kMaxRecoverTries = 3; // then a keyframe
 constexpr size_t kLatencyWindow = 240;
 constexpr int64_t kPathLossIntervalUs = 200'000;
-constexpr int64_t kHistoryUs = 1'000'000;
-constexpr size_t kHistoryMaxBytes = 32u << 20;
 constexpr size_t kNackEntry = 6;
-constexpr int64_t kResendMaxAgeUs = 500'000; // receiver grace is <= 300 ms + RTT
 
 void putU16(uint8_t* p, uint16_t v) { p[0] = uint8_t(v >> 8); p[1] = uint8_t(v); }
 void putU32(uint8_t* p, uint32_t v) { putU16(p, uint16_t(v >> 16)); putU16(p + 2, uint16_t(v)); }
@@ -85,6 +82,22 @@ VideoSendStream::~VideoSendStream()
 void VideoSendStream::attach()
 {
     transport_.setFeedbackHandler(streamId_, [this](const uint8_t* d, size_t n, int64_t) { onFeedback(d, n); });
+    // Sender-side repair rides on the NACK history.
+    if (cfg_.nack) transport_.setLossHandler(streamId_, [this](uint64_t tag, int64_t sentUs) { onLost(tag, sentUs); });
+}
+
+void VideoSendStream::onLost(uint64_t tag, int64_t sentUs)
+{
+    SendHistory::Result r;
+    {
+        std::lock_guard l(historyMutex_);
+        r = history_.onLost(tag, sentUs, nowUs(), [this](const auto& p, uint64_t t) { return resend(p, t); });
+    }
+    if (!r.sent && !r.missed) return;
+    std::lock_guard l(statsMutex_);
+    st_.retransmitted += r.sent;
+    st_.lossRepairs += r.sent;
+    st_.retransmitMisses += r.missed;
 }
 
 void VideoSendStream::onFeedback(const uint8_t* d, size_t n)
@@ -114,43 +127,25 @@ void VideoSendStream::onFeedback(const uint8_t* d, size_t n)
         return;
     }
     case VideoFeedback::Nack: {
-        uint64_t items = 0, sent = 0, missed = 0;
+        uint64_t items = 0;
+        SendHistory::Result r;
+        const int64_t rtt = transport_.ccStats().srttUs;
         {
             std::lock_guard l(historyMutex_);
+            auto resendFn = [this](const auto& p, uint64_t t) { return resend(p, t); };
             for (size_t off = 1; off + kNackEntry <= n; off += kNackEntry) {
-                const uint32_t id = getU32(d + off);
-                const uint16_t index = getU16(d + off + 4);
                 ++items;
-                auto it = std::find_if(history_.begin(), history_.end(), [&](const SentFrame& f) { return f.id == id; });
-                // History is pruned only when a frame is encoded, so while
-                // frames are skipped check the age here too.
-                if (it == history_.end() || nowUs() - it->sentUs > kResendMaxAgeUs) {
-                    ++missed;
-                    continue;
-                }
-                // Resends never push the pacer past the point where new
-                // frames get skipped: fresh video has priority.
-                const size_t bytes = index == NackItem::kWholeFrame ? it->bytes
-                                     : index < it->fragments.size() ? it->fragments[index].size() : 0;
-                if (bytes && !resendFits(bytes)) {
-                    ++missed;
-                    continue;
-                }
-                if (index == NackItem::kWholeFrame) {
-                    for (const auto& frag : it->fragments) resend(frag);
-                    sent += it->fragments.size();
-                } else if (index < it->fragments.size()) {
-                    resend(it->fragments[index]);
-                    ++sent;
-                } else {
-                    ++missed;
-                }
+                const auto one = history_.onNack(getU32(d + off), getU16(d + off + 4), nowUs(), rtt, resendFn);
+                r.sent += one.sent;
+                r.missed += one.missed;
+                r.deduped += one.deduped;
             }
         }
         std::lock_guard l(statsMutex_);
         st_.nackItems += items;
-        st_.retransmitted += sent;
-        st_.retransmitMisses += missed;
+        st_.retransmitted += r.sent;
+        st_.retransmitMisses += r.missed;
+        st_.nackDeduped += r.deduped;
         return;
     }
     }
@@ -163,12 +158,16 @@ bool VideoSendStream::resendFits(size_t bytes) const
     return transport_.pacerQueueUs() + int64_t(double(bytes) * 8e6 / double(rate)) <= skipQueueUs_.load();
 }
 
-void VideoSendStream::resend(const std::vector<uint8_t>& payload)
+bool VideoSendStream::resend(const std::vector<uint8_t>& payload, uint64_t tag)
 {
+    // Resends never push the pacer past the point where new frames get
+    // skipped: fresh video has priority.
+    if (!resendFits(payload.size())) return false;
     uint8_t buf[2048];
     std::memcpy(buf, payload.data(), payload.size());
     buf[16] |= FragmentHeader::kRetransmit; // flags byte
-    transport_.sendPaced(net::wire::kMedia, streamId_, buf, payload.size());
+    transport_.sendPaced(net::wire::kMedia, streamId_, buf, payload.size(), tag);
+    return true;
 }
 
 bool VideoSendStream::start(QString* error)
@@ -412,39 +411,37 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
         if (!window) fecRate = opt.fecRate;
         const double windowRate = opt.fecRate > 0 ? 0.0 : fecRate;
 
-        SentFrame sent;
-        sent.id = frameId_++;
-        sent.sentUs = t0;
+        const uint32_t id = frameId_++;
+        std::vector<std::vector<uint8_t>> fragments; // data fragments, full payloads
+        int fecBlock = 0, fecParity = 0;
         packetizeFrame(
-            sent.id, f->captureUs, isKey, codecId, data, size, maxPayload,
+            id, f->captureUs, isKey, codecId, data, size, maxPayload,
             [&](const uint8_t* p, size_t n) {
-                transport_.sendPaced(net::wire::kMedia, streamId_, p, n);
                 auto h = FragmentHeader::read(p, n);
+                transport_.sendPaced(net::wire::kMedia, streamId_, p, n,
+                                     cfg_.nack && h ? SendHistory::tag(id, h->index) : 0);
                 if (h && h->isParity()) {
                     ++parity;
                     return;
                 }
-                if (window) windowFec_.add(sent.id, p, n);
+                if (window) windowFec_.add(id, p, n);
                 if (cfg_.nack) {
-                    sent.fragments.emplace_back(p, p + n);
-                    sent.bytes += n;
+                    fragments.emplace_back(p, p + n);
+                    if (h) {
+                        fecBlock = h->fecBlock;
+                        fecParity = h->fecParity;
+                    }
                 }
             },
             opt);
         if (window)
-            for (const auto& pkt : windowFec_.endFrame(sent.id, windowRate, net::wire::kMaxPayload)) {
+            for (const auto& pkt : windowFec_.endFrame(id, windowRate, net::wire::kMaxPayload)) {
                 transport_.sendPaced(net::wire::kMedia, streamId_, pkt.data(), pkt.size());
                 ++parity;
             }
         if (cfg_.nack) {
             std::lock_guard l(historyMutex_);
-            historyBytes_ += sent.bytes;
-            history_.push_back(std::move(sent));
-            while (!history_.empty() &&
-                   (t0 - history_.front().sentUs > kHistoryUs || historyBytes_ > kHistoryMaxBytes)) {
-                historyBytes_ -= history_.front().bytes;
-                history_.pop_front();
-            }
+            history_.add(id, t0, std::move(fragments), fecBlock, fecParity);
         }
     }, frameId_);
     const double ms = double(nowUs() - t0) / 1000.0;
@@ -693,6 +690,10 @@ void VideoReceiveStream::decodeLoop()
             st_.height = out->height;
             latencies_.push_back(latency);
             while (latencies_.size() > kLatencyWindow) latencies_.pop_front();
+            if (f.recovered) {
+                recoveredLatencies_.push_back(latency);
+                while (recoveredLatencies_.size() > kLatencyWindow) recoveredLatencies_.pop_front();
+            }
             if (code) {
                 if (resetPattern_.exchange(false)) havePattern_ = false;
                 if (!havePattern_ || *code > lastPattern_) {
@@ -717,15 +718,18 @@ VideoReceiveStream::Stats VideoReceiveStream::stats() const
     updateRate(nowUs(), bytesIn_.load(), st_.decoded, rateBytes_, rateFrames_, rateAtUs_, kbps_, fps_);
     s.kbps = kbps_;
     s.fps = fps_;
-    if (!latencies_.empty()) {
-        std::vector<double> v(latencies_.begin(), latencies_.end());
+    auto summarise = [](const std::deque<double>& d, double& avg, double& p95) {
+        if (d.empty()) return;
+        std::vector<double> v(d.begin(), d.end());
         double sum = 0;
         for (double x : v) sum += x;
-        s.latencyAvgMs = sum / double(v.size());
+        avg = sum / double(v.size());
         const size_t k = std::min(v.size() - 1, v.size() * 95 / 100);
         std::nth_element(v.begin(), v.begin() + long(k), v.end());
-        s.latencyP95Ms = v[k];
-    }
+        p95 = v[k];
+    };
+    summarise(latencies_, s.latencyAvgMs, s.latencyP95Ms);
+    summarise(recoveredLatencies_, s.recoveredLatencyAvgMs, s.recoveredLatencyP95Ms);
     s.stages = stages_.format();
     s.display = FrameHub::instance().displayStats(hubName_);
     return s;

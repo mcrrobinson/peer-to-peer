@@ -30,6 +30,7 @@ struct Impair {
     p2p::net::MediaTransport::LinkSim link; // bottleneck on this peer's outgoing media
     bool cc = true;
     int patternDetail = 0; // CaptureConfig::patternDetail of the video source
+    int bitrateKbps = 4000;
 };
 
 std::unique_ptr<CallController> makePeer(const QString& name, bool autoAccept, MediaCaps caps = navi10Caps(),
@@ -52,7 +53,7 @@ std::unique_ptr<CallController> makePeer(const QString& name, bool autoAccept, M
     o.mediaConfig.video.capture.height = 720;
     o.mediaConfig.video.capture.fps = 30;
     o.mediaConfig.video.capture.patternDetail = imp.patternDetail;
-    o.mediaConfig.video.bitrateKbps = 4000;
+    o.mediaConfig.video.bitrateKbps = imp.bitrateKbps;
     o.mediaConfig.simulatedBurst = imp.burst;
     o.mediaConfig.audio.opus.inbandFec = !imp.audioDred;
     o.mediaConfig.video.fec = imp.fec;
@@ -332,6 +333,33 @@ private slots:
         QVERIFY(rx.assembler.fecRecoveredFragments >= 1);
         QVERIFY(rx.recoveredDecoded >= 1);
         QCOMPARE(rx.patternBad, 0u);
+    }
+
+    void videoRepairsLossUnderDelay()
+    {
+        // A low rate (frames of one or two packets, so a loss is mostly a
+        // whole frame) over 20 ms one way, 2% loss, FEC off: every loss is
+        // repaired by a resend, and the repaired frames shouldn't wait long.
+        Impair imp;
+        imp.loss = 0.02;
+        imp.fec = p2p::video::VideoStreamConfig::Fec::Off;
+        imp.bitrateKbps = 500;
+        imp.link.delayUs = 20'000;
+        auto [tx, rx] = runImpaired(imp, 300, "repair 20ms");
+        qInfo("repair: %.0f kbps, retransmitted %llu (from feedback %llu, nack deduped %llu), nack items %llu, resends received %llu useful %llu, "
+              "recovered %llu (avg %.1f p95 %.1f ms), lost %llu, latency avg %.1f p95 %.1f ms, stages %s",
+              tx.kbps, (unsigned long long)tx.retransmitted, (unsigned long long)tx.lossRepairs,
+              (unsigned long long)tx.nackDeduped, (unsigned long long)tx.nackItems,
+              (unsigned long long)rx.assembler.retransmitsReceived, (unsigned long long)rx.assembler.retransmitsUseful,
+              (unsigned long long)rx.recoveredDecoded, rx.recoveredLatencyAvgMs, rx.recoveredLatencyP95Ms,
+              (unsigned long long)rx.assembler.framesLost, rx.latencyAvgMs, rx.latencyP95Ms, qPrintable(rx.stages));
+        QCOMPARE(rx.patternBad, 0u);
+        QVERIFY2(rx.assembler.framesLost <= 2, qPrintable(QString::number(rx.assembler.framesLost)));
+        // Sender-side repair from transport feedback does some of the work
+        // (whole lost frames: the receiver can't see those until the next
+        // one). Repaired frames cost ~26 ms over the rest (was ~40 ms), but
+        // that is too noisy under load to assert; test_loss_repair does.
+        if (rx.recoveredDecoded >= 3) QVERIFY(tx.lossRepairs >= 1);
     }
 
     void congestionControlAdaptsToBottleneck()

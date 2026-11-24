@@ -4,6 +4,7 @@
 #include "video/video_decoder.h"
 #include "video/video_encoder.h"
 #include "video/rate_ladder.h"
+#include "video/send_history.h"
 #include "video/video_packetizer.h"
 #include "video/window_fec.h"
 #include "video/video_source.h"
@@ -74,6 +75,9 @@ public:
         uint64_t captured = 0, encoded = 0, keyframes = 0, pliReceived = 0, bytes = 0, encodeErrors = 0;
         uint64_t recoverReceived = 0, recoveries = 0; // requests; frames sent that predict from the receiver's last
         uint64_t nackItems = 0, retransmitted = 0, retransmitMisses = 0, parityFragments = 0;
+        // Of the resends, from transport feedback (sender-side repair); NACKed
+        // fragments not resent because a copy was already on its way.
+        uint64_t lossRepairs = 0, nackDeduped = 0;
         uint64_t fecPerFrameFrames = 0, fecWindowFrames = 0; // Fec::Hybrid's choices
         double encodeAvgMs = 0, encodeMaxMs = 0;
         double kbps = 0, fps = 0;
@@ -104,15 +108,10 @@ public:
     Stats stats() const;
 
 private:
-    struct SentFrame {
-        uint32_t id = 0;
-        int64_t sentUs = 0;
-        size_t bytes = 0;
-        std::vector<std::vector<uint8_t>> fragments; // data fragments, full payloads
-    };
     void onFrame(std::shared_ptr<VideoFrame> f);
     void onFeedback(const uint8_t* d, size_t n);
-    void resend(const std::vector<uint8_t>& payload);
+    void onLost(uint64_t tag, int64_t sentUs);
+    bool resend(const std::vector<uint8_t>& payload, uint64_t tag);
     bool resendFits(size_t bytes) const;
     bool openEncoder(const Rung& r, int fps);
     const VideoFrame* scaled(const VideoFrame& f, int w, int h);
@@ -146,8 +145,7 @@ private:
     std::atomic<double> lossEstimate_{0.0};
 
     std::mutex historyMutex_;
-    std::deque<SentFrame> history_;
-    size_t historyBytes_ = 0;
+    SendHistory history_;
 
     mutable std::mutex statsMutex_;
     Stats st_;
@@ -167,6 +165,7 @@ public:
         uint64_t recoveredDecoded = 0; // frames that needed FEC or a resend
         double decodeAvgMs = 0;
         double latencyAvgMs = -1, latencyP95Ms = -1; // capture -> decoded (excl. display)
+        double recoveredLatencyAvgMs = -1, recoveredLatencyP95Ms = -1; // the same, frames that needed FEC / a resend
         // Latency breakdown, avg/p95 ms: encode (sender capture -> encoded),
         // send (-> first packet here: pacer + network), spread (first -> last
         // packet or recovery), wait (complete -> decode start), decode.
@@ -232,7 +231,7 @@ private:
     Stats st_;
     double decodeSumMs_ = 0;
     StageStats stages_{{"encode", "send", "spread", "wait", "decode"}};
-    std::deque<double> latencies_;
+    std::deque<double> latencies_, recoveredLatencies_;
     mutable uint64_t rateBytes_ = 0, rateFrames_ = 0;
     mutable int64_t rateAtUs_ = 0;
     mutable double kbps_ = 0, fps_ = 0;

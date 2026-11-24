@@ -30,6 +30,12 @@ namespace p2p::net::cc {
 // Pacing is requested only within 10 s of a congestion signal (the link is
 // the bottleneck); otherwise packets go out as bursts.
 //
+// Repair: packets sent with a non-zero tag are reported back (onFeedback's
+// |repairs|) as soon as they look lost, for the sender to resend: missing
+// while a packet sent >= reorder window later (or one that arrived that long
+// before the report) made it, or by the 3-packet rule. That early verdict
+// only drives resends; the rate reacts to the 3-packet rule alone.
+//
 // Not thread-safe; times are on the sender's monotonic clock except the
 // arrival times inside the feedback.
 class CongestionController {
@@ -46,15 +52,24 @@ public:
         double lossRate = 0;      // smoothed (fast attack, slow decay), for FEC
         double ceAlpha = 0;
         uint64_t acked = 0, lost = 0, spuriousLost = 0, ceMarked = 0, reports = 0;
+        uint64_t repairs = 0, spuriousRepairs = 0; // reported for resend; of those, arrived after all
         uint64_t delayEvents = 0, lossEvents = 0, ceEvents = 0;
     };
     static constexpr int kStreams = 4;
+    struct Repair {
+        uint8_t stream = 0;
+        uint64_t tag = 0;
+        int64_t sendUs = 0;
+    };
 
     CongestionController() : CongestionController(Config{}) {}
     explicit CongestionController(Config cfg);
 
-    void onPacketSent(uint64_t pn, int64_t nowUs, size_t bytes, uint8_t stream);
-    void onFeedback(const TransportFeedback& fb, int64_t nowUs);
+    // |tag| != 0: report the packet in onFeedback's |repairs| if it is lost.
+    void onPacketSent(uint64_t pn, int64_t nowUs, size_t bytes, uint8_t stream, uint64_t tag = 0);
+    // Appends newly lost tagged packets to |repairs| (each at most once).
+    void onFeedback(const TransportFeedback& fb, int64_t nowUs, std::vector<Repair>* repairs = nullptr);
+    int64_t repairWindowUs() const; // reorder window of the early (time-based) loss verdict
 
     int64_t targetBps() const { return target_; }
     int64_t pacingBps(int64_t nowUs) const;   // 0 = send bursts
@@ -65,8 +80,11 @@ private:
     struct Sent {
         uint64_t pn = 0;
         int64_t sendUs = 0;
+        uint64_t tag = 0;
         uint32_t bytes = 0;
+        uint8_t stream = 0;
         bool acked = false, lost = false;
+        bool repairReported = false;
     };
     struct RateWindow {
         int64_t startUs = 0;

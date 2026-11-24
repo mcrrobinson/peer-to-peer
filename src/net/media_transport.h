@@ -69,6 +69,9 @@ private:
 class MediaTransport {
 public:
     using Handler = std::function<void(const uint8_t* payload, size_t len, int64_t arrivalUs)>;
+    // A media packet sent with a non-zero tag looks lost (transport
+    // feedback); |sentUs| is when it went out. Runs on the receive thread.
+    using LossHandler = std::function<void(uint64_t tag, int64_t sentUs)>;
 
     struct Stats {
         uint64_t packetsSent = 0, bytesSent = 0, sendErrors = 0, simDropped = 0;
@@ -105,6 +108,7 @@ public:
     void setHandler(uint8_t streamId, Handler h);
     // Feedback packets (picture-loss indications, later NACK/CC reports).
     void setFeedbackHandler(uint8_t streamId, Handler h);
+    void setLossHandler(uint8_t streamId, LossHandler h);
     // Testing: drop |fraction| of outgoing packets. |meanBurst| > 1 makes
     // the losses bursty (two-state Gilbert-Elliott model, same average).
     void setSimulatedLoss(double fraction, double meanBurst = 1.0)
@@ -121,7 +125,8 @@ public:
     void stop();
 
     bool send(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len);
-    bool sendPaced(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len);
+    // |tag| != 0: the stream's loss handler hears of it if it is lost.
+    bool sendPaced(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len, uint64_t tag = 0);
     Stats stats() const;
 
     bool congestionControlEnabled() const { return ccEnabled_; }
@@ -134,6 +139,7 @@ private:
     static constexpr size_t kMaxDatagram = wire::kHeaderSize + wire::kMaxPayload + wire::kTagSize;
     struct Queued {
         int64_t queuedUs = 0;
+        uint64_t tag = 0;
         uint8_t type = 0, stream = 0;
         uint16_t len = 0;
         uint8_t data[wire::kMaxPayload];
@@ -147,7 +153,7 @@ private:
     void recvLoop();
     void pacerLoop();
     void simLoop();
-    bool transmit(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len);
+    bool transmit(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len, uint64_t tag = 0);
     bool sendDatagram(const uint8_t* pkt, size_t len, int ecn); // ecn < 0: socket default
     void maybeSendFeedback(int64_t nowUs);
     void refreshPacing(int64_t nowUs);
@@ -159,6 +165,7 @@ private:
     unsigned remoteLen_ = 0;
     std::array<Handler, 256> handlers_;
     std::array<Handler, 256> feedbackHandlers_;
+    std::array<LossHandler, 256> lossHandlers_;
     std::atomic<uint64_t> nextPn_{1};
     ReplayWindow replay_;
     std::atomic<bool> running_{false};

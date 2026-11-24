@@ -65,10 +65,24 @@ void FeedbackBuilder::onPacket(uint64_t pn, int64_t arrivalUs, uint8_t ecn)
     auto& s = ring_[pn % kRing];
     if (s.pn == pn) return; // duplicate
     s = {pn, arrivalUs, ecn};
+    if (expectPn_ != 0 && pn > expectPn_) gap_ = true;
+    expectPn_ = std::max(expectPn_, pn + 1);
     first_ = first_ == 0 ? pn : std::min(first_, pn);
     highest_ = std::max(highest_, pn);
     lowestNew_ = lowestNew_ == 0 ? pn : std::min(lowestNew_, pn);
     ++newCount_;
+}
+
+void FeedbackBuilder::onUnreported(uint64_t pn)
+{
+    if (expectPn_ != 0 && pn > expectPn_) gap_ = true;
+    expectPn_ = std::max(expectPn_, pn + 1);
+}
+
+bool FeedbackBuilder::due(int64_t nowUs, int64_t lastReportUs) const
+{
+    if (newCount_ == 0) return false;
+    return nowUs - lastReportUs >= (gap_ ? kGapMinIntervalUs : kIntervalUs) || newCount_ >= kEarlyPackets;
 }
 
 std::optional<TransportFeedback> FeedbackBuilder::build(int64_t nowUs, size_t maxEntries)
@@ -99,6 +113,7 @@ std::optional<TransportFeedback> FeedbackBuilder::build(int64_t nowUs, size_t ma
     lastReportedHigh_ = highest_;
     lowestNew_ = 0;
     newCount_ = 0;
+    gap_ = false;
     return fb;
 }
 

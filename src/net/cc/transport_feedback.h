@@ -48,9 +48,22 @@ public:
     static constexpr size_t kRing = 4096;
     static constexpr uint64_t kOverlap = 32; // packets repeated from the previous report
 
+    static constexpr int64_t kIntervalUs = 10'000;
+    static constexpr size_t kEarlyPackets = 200;
+    static constexpr int64_t kGapMinIntervalUs = 1'000;
+
     void onPacket(uint64_t pn, int64_t arrivalUs, uint8_t ecn);
+    // A packet that is never reported (the peer's own transport feedback):
+    // only so its number isn't taken for a gap.
+    void onUnreported(uint64_t pn);
     bool hasNew() const { return newCount_ > 0; }
     size_t newCount() const { return newCount_; }
+    // A packet number was skipped since the last report (loss, or reordering).
+    bool gapSeen() const { return gap_; }
+    // A report is due: every 10 ms, after 200 new packets, or soon (>= 1 ms
+    // after the last) once a gap shows, so the sender can resend early.
+    bool due(int64_t nowUs, int64_t lastReportUs) const;
+    int64_t nextDueUs(int64_t lastReportUs) const { return lastReportUs + (gap_ ? kGapMinIntervalUs : kIntervalUs); }
     // Builds a report covering the new arrivals (plus overlap), at most
     // |maxEntries| packets, the newest ones.
     std::optional<TransportFeedback> build(int64_t nowUs, size_t maxEntries);
@@ -67,6 +80,8 @@ private:
     uint64_t lowestNew_ = 0; // lowest packet number received since the last report (0 = none)
     uint64_t lastReportedHigh_ = 0;
     size_t newCount_ = 0;
+    uint64_t expectPn_ = 0; // one past the highest number seen, reported or not
+    bool gap_ = false;
 };
 
 } // namespace p2p::net::cc
