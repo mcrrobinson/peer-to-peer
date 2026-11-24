@@ -206,18 +206,19 @@ bool MediaTransport::send(uint8_t type, uint8_t streamId, const uint8_t* payload
     return transmit(type, streamId, payload, len);
 }
 
-bool MediaTransport::sendPaced(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len)
+bool MediaTransport::sendPaced(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len, bool priority)
 {
     if (len > kMaxPayload) return false;
     if (!ccEnabled_) return transmit(type, streamId, payload, len);
     {
         std::unique_lock l(pacerMutex_);
-        // Keep order: once something is queued, everything queues behind it.
-        if (pacerQueue_.empty() && pacingBps_.load(std::memory_order_relaxed) == 0) {
+        // Keep order: once something is queued, everything queues behind it
+        // (priority packets only behind other priority packets).
+        if (pacerQueue_.empty() && pacerPriority_.empty() && pacingBps_.load(std::memory_order_relaxed) == 0) {
             l.unlock();
             return transmit(type, streamId, payload, len);
         }
-        Queued& q = pacerQueue_.emplace_back();
+        Queued& q = (priority ? pacerPriority_ : pacerQueue_).emplace_back();
         q.queuedUs = nowUs();
         q.type = type;
         q.stream = streamId;
@@ -235,10 +236,12 @@ void MediaTransport::pacerLoop()
     while (running_.load(std::memory_order_relaxed)) {
         {
             std::unique_lock l(pacerMutex_);
-            pacerCv_.wait_for(l, std::chrono::milliseconds(50), [&] { return !pacerQueue_.empty() || !running_; });
-            if (pacerQueue_.empty()) continue;
-            q = pacerQueue_.front();
-            pacerQueue_.pop_front();
+            pacerCv_.wait_for(l, std::chrono::milliseconds(50),
+                              [&] { return !pacerQueue_.empty() || !pacerPriority_.empty() || !running_; });
+            auto& from = !pacerPriority_.empty() ? pacerPriority_ : pacerQueue_;
+            if (from.empty()) continue;
+            q = from.front();
+            from.pop_front();
             pacerBytes_ -= q.len;
         }
         if (nowUs() - q.queuedUs > kPacerMaxAgeUs) {
@@ -254,6 +257,13 @@ void MediaTransport::pacerLoop()
         }
         transmit(q.type, q.stream, q.data, q.len);
     }
+}
+
+void MediaTransport::setPacingOverride(int64_t bps)
+{
+    std::lock_guard l(ccMutex_);
+    pacingOverrideBps_ = bps;
+    refreshPacing(nowUs());
 }
 
 int64_t MediaTransport::pacerQueueUs() const
@@ -372,7 +382,8 @@ void MediaTransport::simLoop()
 void MediaTransport::refreshPacing(int64_t now)
 {
     // ccMutex_ held.
-    pacingBps_.store(ccEnabled_ ? cc_.pacingBps(now) : 0, std::memory_order_relaxed);
+    pacingBps_.store(!ccEnabled_ ? 0 : pacingOverrideBps_ > 0 ? pacingOverrideBps_ : cc_.pacingBps(now),
+                     std::memory_order_relaxed);
 }
 
 void MediaTransport::maybeSendFeedback(int64_t now)

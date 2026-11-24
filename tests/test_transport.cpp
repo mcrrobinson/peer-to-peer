@@ -1,5 +1,6 @@
 #include "net/media_transport.h"
 
+#include <QElapsedTimer>
 #include <QTest>
 
 #include <arpa/inet.h>
@@ -155,6 +156,51 @@ private slots:
         const auto dropped = p.a.stats().simDropped;
         QVERIFY2(dropped > 400 && dropped < 600, qPrintable(QString::number(dropped)));
         QTRY_COMPARE(p.rxB.size(), size_t(1000 - dropped));
+    }
+
+    // A NACK resend queued behind a frame's burst goes out first; the pacer
+    // still holds its rate.
+    void pacerSendsPriorityFirst()
+    {
+        Pair p;
+        QVERIFY(p.setup());
+        p.a.setPacingOverride(2'000'000);
+        std::vector<uint8_t> pkt(1200);
+        QElapsedTimer t;
+        t.start();
+        for (int i = 0; i < 30; ++i) {
+            pkt[0] = uint8_t(i);
+            QVERIFY(p.a.sendPaced(wire::kMedia, wire::kAudio, pkt.data(), pkt.size()));
+        }
+        pkt[0] = 0xff;
+        QVERIFY(p.a.sendPaced(wire::kMedia, wire::kAudio, pkt.data(), pkt.size(), /*priority=*/true));
+        QTRY_COMPARE(p.rxB.size(), size_t(31));
+        const auto elapsedMs = t.elapsed();
+        size_t pos = 0;
+        {
+            std::lock_guard l(p.rxB.m);
+            while (pos < p.rxB.packets.size() && p.rxB.packets[pos][0] != 0xff) ++pos;
+            for (size_t i = 0, n = 0; i < p.rxB.packets.size(); ++i) // the rest keep their order
+                if (i != pos) QCOMPARE(int(p.rxB.packets[i][0]), int(n++));
+        }
+        qInfo("priority packet arrived %zu of 31 after %lld ms for all", pos + 1, (long long)elapsedMs);
+        QVERIFY2(pos <= 1, qPrintable(QString::number(pos)));
+        // 31 x 1256 B on the wire at 2 Mbps = 156 ms.
+        QVERIFY2(elapsedMs >= 120, qPrintable(QString::number(elapsedMs)));
+        QCOMPARE(p.a.stats().pacerDropped, 0u);
+    }
+
+    // Paced packets older than 200 ms are dropped, not sent late.
+    void pacerDropsStalePackets()
+    {
+        Pair p;
+        QVERIFY(p.setup());
+        p.a.setPacingOverride(200'000); // 50 ms per packet
+        std::vector<uint8_t> pkt(1200);
+        for (int i = 0; i < 30; ++i) QVERIFY(p.a.sendPaced(wire::kMedia, wire::kAudio, pkt.data(), pkt.size()));
+        QTRY_COMPARE(p.rxB.size() + p.a.stats().pacerDropped, size_t(30));
+        qInfo("sent %zu, dropped %llu", p.rxB.size(), (unsigned long long)p.a.stats().pacerDropped);
+        QVERIFY(p.rxB.size() >= 3 && p.rxB.size() <= 8);
     }
 
     // Another program's socket on 127.0.0.1:port would get our loopback

@@ -168,7 +168,7 @@ void VideoSendStream::resend(const std::vector<uint8_t>& payload)
     uint8_t buf[2048];
     std::memcpy(buf, payload.data(), payload.size());
     buf[16] |= FragmentHeader::kRetransmit; // flags byte
-    transport_.sendPaced(net::wire::kMedia, streamId_, buf, payload.size());
+    transport_.sendPaced(net::wire::kMedia, streamId_, buf, payload.size(), /*priority=*/true);
 }
 
 bool VideoSendStream::start(QString* error)

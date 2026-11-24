@@ -65,7 +65,9 @@ private:
 // active while the controller sees the link as the bottleneck; otherwise
 // it sends immediately like send(). Packets that waited longer than 200 ms
 // in the pacer are dropped: the receiver has given up (or is about to give
-// up) on their frame, and sending them would only add delay.
+// up) on their frame, and sending them would only add delay. Priority
+// packets (NACK resends) go ahead of everything else queued: the frame they
+// repair holds up decoding, the next frame's burst doesn't.
 class MediaTransport {
 public:
     using Handler = std::function<void(const uint8_t* payload, size_t len, int64_t arrivalUs)>;
@@ -121,8 +123,10 @@ public:
     void stop();
 
     bool send(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len);
-    bool sendPaced(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len);
+    bool sendPaced(uint8_t type, uint8_t streamId, const uint8_t* payload, size_t len, bool priority = false);
     Stats stats() const;
+    // Testing: pace at |bps| regardless of the controller (0 = controller).
+    void setPacingOverride(int64_t bps);
 
     bool congestionControlEnabled() const { return ccEnabled_; }
     int64_t targetBps() const;
@@ -176,6 +180,7 @@ private:
     cc::CongestionController cc_;
     bool ccEnabled_ = true;
     std::atomic<int64_t> pacingBps_{0};
+    int64_t pacingOverrideBps_ = 0; // ccMutex_
     cc::FeedbackBuilder feedback_; // receive thread only
     int64_t lastFeedbackUs_ = 0;
 
@@ -183,6 +188,7 @@ private:
     mutable std::mutex pacerMutex_;
     std::condition_variable pacerCv_;
     std::deque<Queued> pacerQueue_;
+    std::deque<Queued> pacerPriority_; // sent before pacerQueue_
     size_t pacerBytes_ = 0;
     int64_t pacerNextUs_ = 0;
     std::thread pacerThread_;
