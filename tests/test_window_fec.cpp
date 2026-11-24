@@ -188,6 +188,10 @@ private slots:
         QVERIFY(!perFrameFecFits(3 * chunk, mp, 0.07, 0.30));
         QVERIFY(perFrameFecFits(32 * chunk, mp, 0.07, 0.1));        // big frame: 3/32
         QVERIFY(!perFrameFecFits(32 * chunk, mp, 0.07, 0.05));
+        // Rounded up per frame, not per block: 33 packets at 10.5% -> 4
+        // parity (12%), not 2 blocks x 4 (24%).
+        QVERIFY(perFrameFecFits(33 * chunk, mp, 0.105, 0.13));
+        QVERIFY(!perFrameFecFits(33 * chunk, mp, 0.105, 0.11));
     }
 
     void zeroRateSendsNothing()

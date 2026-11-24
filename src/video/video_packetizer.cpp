@@ -18,12 +18,10 @@ uint64_t getU64(const uint8_t* p) { return uint64_t(getU32(p)) << 32 | getU32(p 
 
 constexpr size_t kLenPrefix = 2; // FEC symbols start with the fragment length
 
-// Data fragment index range of |block|.
-std::pair<int, int> blockRange(const FragmentHeader& h, int block)
-{
-    const int lo = block * h.fecBlock;
-    return {lo, std::min<int>(h.count, lo + h.fecBlock)};
-}
+// Fragment indices of |block|: data i (i < blockData) is block + i * nb,
+// parity j is count + block + j * nb.
+int dataIndex(const FragmentHeader& h, int block, int i) { return block + i * h.blocks(); }
+size_t parityIndex(const FragmentHeader& h, int block, int j) { return size_t(block + j * h.blocks()); }
 } // namespace
 
 void FragmentHeader::write(uint8_t* p) const
@@ -36,10 +34,10 @@ void FragmentHeader::write(uint8_t* p) const
     p[17] = codec;
     putU16(p + 18, width);
     putU16(p + 20, height);
-    p[22] = fecParity;
-    p[23] = fecBlock;
-    putU16(p + 24, encodeDelay10Us);
-    p[26] = refBack;
+    putU16(p + 22, fecParity);
+    p[24] = fecBlock;
+    putU16(p + 25, encodeDelay10Us);
+    p[27] = refBack;
 }
 
 std::optional<FragmentHeader> FragmentHeader::read(const uint8_t* p, size_t len)
@@ -54,16 +52,18 @@ std::optional<FragmentHeader> FragmentHeader::read(const uint8_t* p, size_t len)
     h.codec = p[17];
     h.width = getU16(p + 18);
     h.height = getU16(p + 20);
-    h.fecParity = p[22];
-    h.fecBlock = p[23];
-    h.encodeDelay10Us = getU16(p + 24);
-    h.refBack = p[26];
+    h.fecParity = getU16(p + 22);
+    h.fecBlock = p[24];
+    h.encodeDelay10Us = getU16(p + 25);
+    h.refBack = p[27];
     if (h.count == 0) return std::nullopt;
     if (h.fecParity == 0) {
         if (h.index >= h.count) return std::nullopt;
     } else {
-        if (h.fecBlock == 0 || int(h.fecBlock) + int(h.fecParity) > net::fec::kMaxShards) return std::nullopt;
-        if (int(h.index) >= int(h.count) + h.blocks() * int(h.fecParity)) return std::nullopt;
+        // Every block has parity; block 0 is the largest.
+        if (h.fecBlock == 0 || int(h.fecParity) < h.blocks()) return std::nullopt;
+        if (h.blockData(0) + h.blockParity(0) > net::fec::kMaxShards) return std::nullopt;
+        if (int(h.index) >= int(h.count) + int(h.fecParity)) return std::nullopt;
     }
     return h;
 }
@@ -78,10 +78,14 @@ FragmentPlan planFragments(size_t size, size_t maxPayload, const PacketizeOption
     if (count > 0xfff0) return plan;
     plan.count = count;
     if (opt.fecRate > 0) {
+        // Rounded up over the whole frame, not per block: 33 fragments at
+        // 10% get 4 parity, not 2 x 4.
         const int block = std::clamp(opt.fecBlockSize, 1, 200);
-        const int blockLen = std::min<int>(block, int(count));
         plan.fecBlock = block;
-        plan.fecParity = std::clamp(int(std::ceil(blockLen * opt.fecRate)), 1, 255 - block);
+        const int nb = int((count + size_t(block) - 1) / size_t(block));
+        const int k0 = int((count + size_t(nb) - 1) / size_t(nb));
+        const int want = int(std::ceil(double(count) * opt.fecRate - 1e-9));
+        plan.fecParity = std::clamp(want, nb, std::min(0xffff, nb * (net::fec::kMaxShards - k0)));
     }
     return plan;
 }
@@ -111,7 +115,7 @@ size_t packetizeFrame(uint32_t frameId, int64_t captureUs, bool keyframe, uint8_
     h.width = opt.width;
     h.height = opt.height;
     h.fecBlock = uint8_t(plan.fecBlock);
-    h.fecParity = uint8_t(plan.fecParity);
+    h.fecParity = uint16_t(plan.fecParity);
 
     size_t off = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -126,26 +130,27 @@ size_t packetizeFrame(uint32_t frameId, int64_t captureUs, bool keyframe, uint8_
     if (h.fecParity) {
         const size_t symLen = kLenPrefix + per;
         std::vector<uint8_t> symbols;
-        std::vector<std::vector<uint8_t>> parity;
+        std::vector<std::vector<uint8_t>> blockParity, parity(h.fecParity);
         for (int b = 0; b < h.blocks(); ++b) {
-            const auto [lo, hi] = blockRange(h, b);
-            symbols.assign(size_t(hi - lo) * symLen, 0);
+            const int k = h.blockData(b);
+            symbols.assign(size_t(k) * symLen, 0);
             std::vector<const uint8_t*> ptrs;
-            for (int i = lo; i < hi; ++i) {
-                uint8_t* s = symbols.data() + size_t(i - lo) * symLen;
-                const size_t start = size_t(i) * per;
+            for (int i = 0; i < k; ++i) {
+                uint8_t* s = symbols.data() + size_t(i) * symLen;
+                const size_t start = size_t(dataIndex(h, b, i)) * per;
                 const size_t n = std::min(per, size - start);
                 putU16(s, uint16_t(n));
                 std::memcpy(s + kLenPrefix, data + start, n);
                 ptrs.push_back(s);
             }
-            net::fec::encode(ptrs, symLen, h.fecParity, parity);
-            for (int j = 0; j < h.fecParity; ++j) {
-                h.index = uint16_t(int(count) + b * h.fecParity + j);
-                h.write(buf);
-                std::memcpy(buf + FragmentHeader::kSize, parity[size_t(j)].data(), symLen);
-                sendFragment(buf, FragmentHeader::kSize + symLen);
-            }
+            net::fec::encode(ptrs, symLen, h.blockParity(b), blockParity);
+            for (int j = 0; j < h.blockParity(b); ++j) parity[parityIndex(h, b, j)] = std::move(blockParity[size_t(j)]);
+        }
+        for (size_t j = 0; j < parity.size(); ++j) {
+            h.index = uint16_t(count + j);
+            h.write(buf);
+            std::memcpy(buf + FragmentHeader::kSize, parity[j].data(), symLen);
+            sendFragment(buf, FragmentHeader::kSize + symLen);
         }
     }
     return count;
@@ -187,7 +192,7 @@ void FrameAssembler::insert(const FragmentHeader& h, const uint8_t* data, size_t
         p.firstArrivalUs = arrivalUs;
         p.chunks.resize(h.count);
         p.retries.resize(h.count);
-        p.parity.resize(size_t(h.blocks() * h.fecParity));
+        p.parity.resize(h.fecParity);
         it = partial_.emplace(h.frameId, std::move(p)).first;
     }
     Partial& p = it->second;
@@ -207,7 +212,7 @@ void FrameAssembler::insert(const FragmentHeader& h, const uint8_t* data, size_t
             return;
         }
         p.parity[pi].assign(data, data + len);
-        block = int(pi) / h.fecParity;
+        block = int(pi) % h.blocks();
     } else {
         if (!p.chunks[h.index].empty() || len == 0) return; // duplicate fragment
         p.chunks[h.index].assign(data, data + len);
@@ -221,7 +226,7 @@ void FrameAssembler::insert(const FragmentHeader& h, const uint8_t* data, size_t
             ++st_.retransmitsUseful;
             p.recovered = true;
         }
-        if (h.fecParity) block = h.index / h.fecBlock;
+        if (h.fecParity) block = h.index % h.blocks();
     }
     if (block >= 0 && p.received < h.count) tryRecover(p, block);
 
@@ -236,32 +241,31 @@ void FrameAssembler::tryRecover(Partial& p, int block)
 {
     const FragmentHeader& h = p.first;
     if (p.symbolLen == 0) return;
-    const auto [lo, hi] = blockRange(h, block);
-    const int k = hi - lo, m = h.fecParity;
+    const int k = h.blockData(block), m = h.blockParity(block);
     int haveData = 0, haveParity = 0;
-    for (int i = lo; i < hi; ++i) haveData += !p.chunks[size_t(i)].empty();
+    for (int i = 0; i < k; ++i) haveData += !p.chunks[size_t(dataIndex(h, block, i))].empty();
     if (haveData == k) return;
-    for (int j = 0; j < m; ++j) haveParity += !p.parity[size_t(block * m + j)].empty();
+    for (int j = 0; j < m; ++j) haveParity += !p.parity[parityIndex(h, block, j)].empty();
     if (haveData + haveParity < k) return;
 
     const size_t L = p.symbolLen;
     std::vector<std::vector<uint8_t>> shards(size_t(k + m));
-    for (int i = lo; i < hi; ++i) {
-        const auto& c = p.chunks[size_t(i)];
+    for (int i = 0; i < k; ++i) {
+        const auto& c = p.chunks[size_t(dataIndex(h, block, i))];
         if (c.empty()) continue;
         if (c.size() + kLenPrefix > L) return; // inconsistent sizes; leave it to NACK
-        auto& s = shards[size_t(i - lo)];
+        auto& s = shards[size_t(i)];
         s.assign(L, 0);
         putU16(s.data(), uint16_t(c.size()));
         std::memcpy(s.data() + kLenPrefix, c.data(), c.size());
     }
-    for (int j = 0; j < m; ++j) shards[size_t(k + j)] = p.parity[size_t(block * m + j)];
+    for (int j = 0; j < m; ++j) shards[size_t(k + j)] = p.parity[parityIndex(h, block, j)];
     if (!net::fec::decode(k, m, L, shards)) return;
 
-    for (int i = lo; i < hi; ++i) {
-        auto& c = p.chunks[size_t(i)];
+    for (int i = 0; i < k; ++i) {
+        auto& c = p.chunks[size_t(dataIndex(h, block, i))];
         if (!c.empty()) continue;
-        const auto& s = shards[size_t(i - lo)];
+        const auto& s = shards[size_t(i)];
         const size_t n = getU16(s.data());
         if (n == 0 || n + kLenPrefix > L) {
             ++st_.malformed;
@@ -414,17 +418,20 @@ std::vector<NackItem> FrameAssembler::collectNacks(int64_t nowUs, const NackPoli
         const FragmentHeader& h = p.first;
         // While waiting to resync only a frame we could start from helps.
         if (!haveNext_ && !startsDecodable(id, h.flags & FragmentHeader::kKeyframe, h.refBack)) continue;
+        // Without FEC the whole frame is one block of stride 1.
         const int blocks = h.fecParity ? h.blocks() : 1;
         for (int b = 0; b < blocks; ++b) {
-            const auto [lo, hi] = h.fecParity ? blockRange(h, b) : std::pair<int, int>{0, int(h.count)};
+            const int k = h.fecParity ? h.blockData(b) : int(h.count);
+            const int m = h.fecParity ? h.blockParity(b) : 0;
             int have = 0;
-            for (int i = lo; i < hi; ++i) have += !p.chunks[size_t(i)].empty();
-            for (int j = 0; h.fecParity && j < h.fecParity; ++j) have += !p.parity[size_t(b * h.fecParity + j)].empty();
-            int need = (hi - lo) - have; // fragments FEC can't make up for
-            for (int i = lo; i < hi && need > 0; ++i) {
-                if (!p.chunks[size_t(i)].empty()) continue;
+            for (int i = 0; i < k; ++i) have += !p.chunks[size_t(b + i * blocks)].empty();
+            for (int j = 0; j < m; ++j) have += !p.parity[parityIndex(h, b, j)].empty();
+            int need = k - have; // fragments FEC can't make up for
+            for (int i = 0; i < k && need > 0; ++i) {
+                const size_t idx = size_t(b + i * blocks);
+                if (!p.chunks[idx].empty()) continue;
                 --need;
-                if (due(p.retries[size_t(i)])) out.push_back({id, uint16_t(i)});
+                if (due(p.retries[idx])) out.push_back({id, uint16_t(idx)});
             }
         }
     }

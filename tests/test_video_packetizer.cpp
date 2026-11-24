@@ -3,6 +3,7 @@
 #include <QTest>
 
 #include <algorithm>
+#include <cmath>
 #include <random>
 
 using namespace p2p::video;
@@ -78,6 +79,26 @@ private slots:
         b[5] = 9; // index == count
         QVERIFY(!FragmentHeader::read(b, sizeof(b)));
         QVERIFY(!FragmentHeader::read(b, 5));
+
+        // FEC fields: parity counted over the frame (> 255 fits).
+        FragmentHeader f{1, 1299, 1000};
+        f.fecParity = 300;
+        f.fecBlock = 32;
+        f.write(b);
+        r = FragmentHeader::read(b, sizeof(b));
+        QVERIFY(r);
+        QCOMPARE(r->fecParity, uint16_t(300));
+        QCOMPARE(r->fecBlock, uint8_t(32));
+        QCOMPARE(r->blocks(), 32);
+        QCOMPARE(r->blockData(0) + r->blockParity(0), 32 + 10);
+        QCOMPARE(r->blockData(31) + r->blockParity(31), 31 + 9);
+        f.index = 1300; // past the last parity
+        f.write(b);
+        QVERIFY(!FragmentHeader::read(b, sizeof(b)));
+        f.index = 0;
+        f.fecParity = 31; // a block without parity
+        f.write(b);
+        QVERIFY(!FragmentHeader::read(b, sizeof(b)));
     }
 
     void fragmentsFitAndAreBalanced()
@@ -249,24 +270,57 @@ private slots:
 
     void fecRebuildsLostFragments()
     {
-        // 100 kB keyframe, 25% parity in blocks of 16: lose 3 fragments in
-        // one block and 1 in another (including the short last fragment).
+        // 100 kB keyframe, 25% parity in blocks of <= 16: 73 data in 5
+        // interleaved blocks (data i in block i % 5) with ceil(73 * .25) = 19
+        // parity (4,4,4,4,3). Lose 4 fragments of block 0 and the short last
+        // fragment (block 2).
         const auto data = payload(100'000, 9);
         auto frags = split(1, data, true, 1400, 0.25, 16);
         const size_t nData = dataOnly(frags).size();
         QCOMPARE(nData, size_t(73));
-        QCOMPARE(frags.size() - nData, size_t(5 * 4)); // 5 blocks x ceil(16 * .25)
+        QCOMPARE(frags.size() - nData, size_t(19));
+        QCOMPARE(frags.back().h.blocks(), 5);
         std::vector<Frag> kept;
         for (const auto& f : frags)
-            if (f.h.index != 0 && f.h.index != 5 && f.h.index != 15 && f.h.index != nData - 1) kept.push_back(f);
+            if (f.h.index != 0 && f.h.index != 5 && f.h.index != 10 && f.h.index != 15 && f.h.index != nData - 1)
+                kept.push_back(f);
         FrameAssembler a;
         feed(a, kept);
         auto out = a.poll(0);
         QCOMPARE(out.size(), size_t(1));
         QCOMPARE(out[0].data, data);
         QVERIFY(out[0].recovered);
-        QCOMPARE(a.stats().fecRecoveredFragments, 4u);
+        QCOMPARE(a.stats().fecRecoveredFragments, 5u);
         QCOMPARE(a.stats().fecRecoveredFrames, 1u);
+    }
+
+    void fecSpreadsBurstOverBlocks()
+    {
+        // Same frame: a burst of 15 consecutive data fragments costs each
+        // block 3, within its parity (contiguous blocks of 16 would lose 15
+        // in one).
+        const auto data = payload(100'000, 9);
+        const auto frags = split(1, data, true, 1400, 0.25, 16);
+        std::vector<Frag> kept;
+        for (const auto& f : frags)
+            if (f.h.index < 20 || f.h.index >= 35) kept.push_back(f);
+        FrameAssembler a;
+        feed(a, kept);
+        auto out = a.poll(0);
+        QCOMPARE(out.size(), size_t(1));
+        QCOMPARE(out[0].data, data);
+        QCOMPARE(a.stats().fecRecoveredFragments, 15u);
+        // 5 lost in block 1 (1, 6, 11, 16, 21), which has 4 parity: only the
+        // shortfall is requested, from that block.
+        kept.clear();
+        for (const auto& f : frags)
+            if (f.h.index % 5 != 1 || f.h.index > 21) kept.push_back(f);
+        FrameAssembler b;
+        feed(b, kept);
+        QVERIFY(b.poll(0).empty());
+        const auto n = b.collectNacks(5'000, {});
+        QCOMPARE(n.size(), size_t(1));
+        QCOMPARE(n[0].index, uint16_t(1));
     }
 
     void fecGivesUpBeyondParity()
@@ -330,6 +384,79 @@ private slots:
         QCOMPARE(out.size(), size_t(2));
         QCOMPARE(out[0].id, 2u);
         QCOMPARE(out[1].id, 3u);
+    }
+
+    void fecParityTracksRate()
+    {
+        // Parity per frame is the rate rounded up over the whole frame (at
+        // least one per block), not per block: 33 fragments at 10% -> 4, not
+        // 2 blocks x 4.
+        const size_t chunk = 1400 - FragmentHeader::kSize - 2;
+        int worstExcess = 0;
+        for (double rate : {0.034, 0.07, 0.105, 0.2, 0.5})
+            for (size_t n = 1; n <= 200; ++n) {
+                PacketizeOptions opt;
+                opt.fecRate = rate;
+                const auto plan = planFragments(n * chunk, 1400, opt);
+                QCOMPARE(plan.count, n);
+                const int want = std::max(int(std::ceil(rate * double(n) - 1e-9)), plan.blocks());
+                QVERIFY(plan.parityTotal() >= want);
+                worstExcess = std::max(worstExcess, plan.parityTotal() - want);
+            }
+        qInfo("worst parity above max(ceil(rate*n), blocks): %d", worstExcess);
+        QCOMPARE(worstExcess, 0);
+    }
+
+    void fecBurstMonteCarlo()
+    {
+        // Gilbert-Elliott loss (2% average, mean burst 3) over a stream of
+        // frames sent back to back; no NACK. Parity overhead and the frames
+        // FEC can't rebuild, for large (multi-block) and small (single-block)
+        // frames. Contiguous blocks with per-block rounding (before):
+        // keyframes 14.9% overhead / 11.1% unrecovered, large @ 7% 11.2% /
+        // 15.5%; small frames are unchanged (10.3% / 5.3%).
+        struct Case {
+            const char* name;
+            int nLo, nHi;
+            double rate;
+            double maxOverheadPct, maxUnrecoveredPct; // < 0: report only
+        };
+        for (const Case c : {Case{"keyframes 33-128", 33, 128, 0.105, 11.5, 6.0},
+                             Case{"large 33-128", 33, 128, 0.07, 8.0, 12.0},
+                             Case{"large 33-128", 33, 128, 0.112, 12.5, 6.0},
+                             Case{"large 33-128", 33, 128, 0.15, 16.0, 3.0},
+                             Case{"small 1-32", 1, 32, 0.07, -1, -1}}) {
+            const size_t chunk = 128 - FragmentHeader::kSize - 2;
+            uint64_t dataN = 0, parityN = 0, hit = 0, unrecovered = 0, frames = 0;
+            for (uint32_t seed = 1; seed <= 4; ++seed) {
+                std::mt19937 rng(seed);
+                std::uniform_int_distribution<int> sizeDist(c.nLo, c.nHi);
+                std::uniform_real_distribution<double> u(0, 1);
+                const double toGood = 1.0 / 3.0, toBad = 0.02 * toGood / 0.98;
+                bool bad = false;
+                for (int i = 0; i < 1000; ++i) {
+                    const auto data = payload(size_t(sizeDist(rng)) * chunk - 5, uint8_t(i));
+                    const auto frags = split(uint32_t(i), data, true, 128, c.rate);
+                    std::vector<Frag> kept;
+                    for (const auto& f : frags) {
+                        bad = bad ? u(rng) >= toGood : u(rng) < toBad;
+                        if (!bad) kept.push_back(f);
+                        (f.h.isParity() ? parityN : dataN) += 1;
+                    }
+                    FrameAssembler a;
+                    feed(a, kept);
+                    const auto out = a.poll(0);
+                    ++frames;
+                    if (kept.size() < frags.size()) ++hit;
+                    if (out.size() != 1 || out[0].data != data) ++unrecovered;
+                }
+            }
+            qInfo("%s @ %.3f: overhead %.1f%%, frames hit %llu / %llu, unrecovered %llu (%.2f%%)", c.name, c.rate,
+                  100.0 * double(parityN) / double(dataN), (unsigned long long)hit, (unsigned long long)frames,
+                  (unsigned long long)unrecovered, 100.0 * double(unrecovered) / double(frames));
+            if (c.maxOverheadPct >= 0) QVERIFY(100.0 * double(parityN) / double(dataN) <= c.maxOverheadPct);
+            if (c.maxUnrecoveredPct >= 0) QVERIFY(100.0 * double(unrecovered) / double(frames) <= c.maxUnrecoveredPct);
+        }
     }
 
     void frameIdWrapAround()

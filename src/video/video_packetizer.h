@@ -16,7 +16,7 @@ namespace p2p::video {
 //   u32 frame id | u16 fragment index | u16 data fragment count |
 //   u64 capture time (sender us) | u8 flags | u8 codec |
 //   u16 display width | u16 display height |
-//   u8 FEC parity per block | u8 FEC block size | u16 encode delay |
+//   u16 FEC parity fragments (whole frame) | u8 FEC block size | u16 encode delay |
 //   u8 reference: frames back to the one this frame predicts from
 //      (0 = none / keyframe; 1 = the previous frame)
 //
@@ -28,15 +28,18 @@ namespace p2p::video {
 // on Mesa) pad the coded size, e.g. 1080 -> 1088, without a conformance
 // window.
 //
-// FEC: data fragments are grouped into blocks of |fecBlock| consecutive
-// fragments; each block gets |fecParity| Reed-Solomon parity fragments,
-// with indices count + block * fecParity + j. A parity fragment protects
-// the symbols [u16 data length | data zero-padded], so a rebuilt fragment
-// knows its own length.
+// FEC: the frame's |count| data fragments form nb = ceil(count / fecBlock)
+// Reed-Solomon blocks, interleaved: data fragment i and parity fragment
+// count + j belong to block i % nb and j % nb. Block sizes (data and
+// parity) thus differ by at most one, every block has >= 1 parity, and a
+// burst of consecutive losses spreads over all blocks. A parity fragment
+// protects the symbols [u16 data length | data zero-padded], so a rebuilt
+// fragment knows its own length.
 //
-// The whole frame is sent as one burst (no pacing on a LAN).
+// Data goes out first, in index order, then the parity (index order, so
+// round robin over the blocks).
 struct FragmentHeader {
-    static constexpr size_t kSize = 27;
+    static constexpr size_t kSize = 28;
     // kTestPattern: the sender's source is the synthetic pattern, so the
     // receiver can verify the frame number embedded in the pixels.
     // kRetransmit: a resend in answer to a NACK.
@@ -51,8 +54,8 @@ struct FragmentHeader {
     uint8_t flags = 0;
     uint8_t codec = 0;
     uint16_t width = 0, height = 0; // 0 = unknown
-    uint8_t fecParity = 0;          // parity fragments per block, 0 = no FEC
-    uint8_t fecBlock = 0;
+    uint16_t fecParity = 0;         // parity fragments of the whole frame, 0 = no FEC
+    uint8_t fecBlock = 0;           // most data fragments per block
     // Capture -> encoder output on the sender, in 10 us units (latency
     // breakdown); saturates at 0xffff.
     uint16_t encodeDelay10Us = 0;
@@ -60,6 +63,9 @@ struct FragmentHeader {
 
     bool isParity() const { return index >= count; }
     int blocks() const { return fecParity ? (count + fecBlock - 1) / fecBlock : 0; }
+    // Data / parity fragments of |block| (the first ones take the remainders).
+    int blockData(int block) const { return count / blocks() + (block < count % blocks()); }
+    int blockParity(int block) const { return fecParity / blocks() + (block < fecParity % blocks()); }
     void write(uint8_t* p) const;
     static std::optional<FragmentHeader> read(const uint8_t* p, size_t len);
 };
@@ -67,8 +73,9 @@ struct FragmentHeader {
 struct PacketizeOptions {
     uint8_t extraFlags = 0;
     uint16_t width = 0, height = 0;
-    // Parity fragments as a fraction of data fragments (0 = off). Each
-    // block gets ceil(blockSize * fecRate) parity fragments.
+    // Parity fragments as a fraction of data fragments (0 = off): the frame
+    // gets ceil(count * fecRate) parity fragments, at least one per block,
+    // spread evenly over its blocks of at most |fecBlockSize| data fragments.
     double fecRate = 0.0;
     int fecBlockSize = 32;
     int64_t encodedUs = 0; // when the encoder produced the frame (0 = unknown), sender clock
@@ -76,12 +83,12 @@ struct PacketizeOptions {
 };
 
 // How packetizeFrame splits a frame: data fragments (0 = too large) and
-// Reed-Solomon parity per block.
+// Reed-Solomon parity fragments in all.
 struct FragmentPlan {
     size_t count = 0;
     int fecBlock = 0, fecParity = 0;
     int blocks() const { return fecParity ? int((count + size_t(fecBlock) - 1) / size_t(fecBlock)) : 0; }
-    int parityTotal() const { return blocks() * fecParity; }
+    int parityTotal() const { return fecParity; }
 };
 FragmentPlan planFragments(size_t size, size_t maxPayload, const PacketizeOptions& opt);
 

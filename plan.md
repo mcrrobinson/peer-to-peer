@@ -61,7 +61,8 @@ Other flags: `--cc on|off`, `--min-video-bitrate`, `--fec auto|off|<pct>`, `--no
 
 Video fragment header (24 B, inside the encrypted payload): frame id, index, data-fragment count,
 capture µs, flags (key / test-pattern / retransmit), codec, display w/h (Mesa pads 1080→1088 with
-no conformance window, so the receiver crops), FEC parity-per-block, FEC block size. Video
+no conformance window, so the receiver crops), FEC parity count (u16, whole frame), FEC block
+size (max data per block; blocks interleaved, data i / parity j in block i % nb / j % nb). Video
 feedback kinds: PLI, NACK (frame id + index, 0xffff = whole frame). Transport feedback (wire type 3):
 report µs, base pn, count, u16 per packet {received, ECN, arrival offset in 64 µs units}.
 
@@ -126,7 +127,8 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       FEC is now capped to the budget left above the current rung: 600 kbps → 0 drops, 42–48 ms,
       no audio concealed; 1000 kbps, 2 Mbps and LAN unchanged. **Open:** at mid rungs the
       ≥ 1-parity rounding still makes real FEC overhead larger than the displayed rate (e.g.
-      "fec 9%" ≈ 50% real at 941 kbps). A prototype spreading parity across small frames fixed
+      "fec 9%" ≈ 50% real at 941 kbps; frames > 32 fragments since fixed, see balanced RS
+      blocks). A prototype spreading parity across small frames fixed
       fixed-rate FEC but hurt 2%-loss runs under the old NACK timing; not retried since (f).
       Verified with real netem `bottleneck` + GUI (camera 1080p60 one way, pattern back):
       `--cc off` → 87–90% loss, video ~1 frame / 30 s, 0.4–1 s latency, ~40% audio concealed;
@@ -264,6 +266,28 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       its tail by dropping ~6 frames/s at the sender (those never count in latency); hybrid sends
       every frame at +72 ms p95. Also fixed: a stale call test that expected every loss to cost
       a keyframe (flaky since the native encoder recovers without one).
+    - Balanced, interleaved RS blocks. Per-frame RS used contiguous blocks of 32 with
+      ceil(32·rate) parity each, so 33 fragments at 10% got 2×4 = 8 parity (24%), and a burst
+      of consecutive losses landed in one block. Now a frame gets ceil(count·rate) parity in all
+      (≥ 1 per block), spread over nb = ceil(count/32) blocks that interleave (data i, parity j
+      in block i % nb, j % nb; sizes differ by ≤ 1). Header: u16 parity total (28 B, wire
+      break). Data still goes out first in index order (window FEC relies on it), then parity in
+      index order = round robin over blocks. Frames ≤ 32 fragments are unchanged (same packets);
+      that's most P-frames below ~40 kB, so the "fec 9% ≈ 50% real" small-frame case is not
+      touched, and hybrid already sends those to the window code when the rounding doesn't fit.
+      Gain is for keyframes / large frames: hybrid picks per-frame RS more often (33 at 10.5%
+      now 12%, was 24%). Monte Carlo (`fecBurstMonteCarlo`, GE 2% loss, mean burst 3, no NACK,
+      4000 frames): keyframes 33–128 fragments @ 10.5%: overhead 14.9 → 11.1%, unrecovered
+      11.1 → 4.1%; large @ 7%: 11.2 → 7.6%, 15.5 → 9.0%; at equal overhead (old 7% = 11.2% vs
+      new 11.2% = 11.8%) unrecovered 15.5 → 3.4% (interleaving does most of it); small 1–32
+      unchanged (10.3%, 5.3%). Not done from the idea: parity interleaved among the data (RS is
+      MDS: inside one block any k of k+m rebuild, so position doesn't matter; across blocks the
+      striding already spreads bursts), rounding down with the remainder to window FEC (would
+      move small frames off per-frame RS, the latency loser in the table above), and a measured
+      overhead EWMA in the budget divisor (with `fecCap_` real overhead already can't exceed the
+      target; a larger divisor would only lower the rung). Tests: `fecParityTracksRate`
+      (parity = max(ceil(rate·n), blocks) for n = 1..200; worst excess was 15), burst spread /
+      NACK shortfall per strided block, header round trip, hybrid decision for 33 fragments.
     - WebRTC A/B (`tools/webrtc_ab/`: Chrome loopback page — two RTCPeerConnections, host UDP,
       stock settings — sending a 1920x1080 canvas redrawn at 60 fps that flashes like
       `--video-source flash`, switch times on CLOCK_MONOTONIC via a local server, so
