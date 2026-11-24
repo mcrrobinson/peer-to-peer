@@ -58,6 +58,17 @@ bool AudioPipeline::start(QString* error)
                          (kSampleRate / kFrameSamples);
         rate_ = std::make_unique<AudioRateController>(rc);
     }
+    // LBRR only. With DRED the hint is DRED's share of the bitrate: below ~5%
+    // DRED gets no bits at all, and 20% narrows 48 kbps to wideband for a few
+    // more recovered frames - a trade for the LBRR/DRED listening test, so
+    // DRED keeps the fixed hint.
+    lossHintPct_ = cfg_.opus.expectedLossPct;
+    if (cfg_.adaptiveLossHint && enc_.lbrrEnabled()) {
+        LossHintController::Config lc;
+        lc.lossyPct = cfg_.opus.expectedLossPct;
+        lossHint_ = std::make_unique<LossHintController>(lc);
+        lossHintPct_ = lossHint_->hint();
+    }
 
     io_ = cfg_.useDevice ? createDeviceAudioIO(cfg_.periodMs) : std::make_unique<SimulatedAudioIO>(cfg_.periodMs);
     // APM only makes sense for a real microphone. It is created even with
@@ -229,6 +240,7 @@ void AudioPipeline::encodeAndSend()
     putU32(pkt + 4, ts_);
     putU64(pkt + 8, uint64_t(capStartUs_));
     if (rate_ && seq_ % kRateCheckFrames == 0) adaptBitrate(capStartUs_);
+    if (lossHint_ && seq_ % kRateCheckFrames == 0) adaptLossHint(capStartUs_);
     const int n = enc_.encode(capFrame_, kFrameSamples, pkt + kAudioHeader, int(sizeof(pkt) - kAudioHeader));
     ++seq_;
     ts_ += kFrameSamples;
@@ -249,6 +261,17 @@ void AudioPipeline::adaptBitrate(int64_t nowUs)
     bitrateChanges_.fetch_add(1, std::memory_order_relaxed);
     qCInfo(lcAudio) << "opus bitrate ->" << bps / 1000 << "kbps (cc target" << transport_.targetBps() / 1000
                     << "kbps)";
+}
+
+void AudioPipeline::adaptLossHint(int64_t nowUs)
+{
+    // Transport-wide loss from the peer's feedback; measured with or without
+    // congestion control. Audio shares the path, so it sees the same loss.
+    if (!lossHint_->update(transport_.ccStats().lossRate, nowUs)) return;
+    const int pct = lossHint_->hint();
+    enc_.setExpectedLoss(pct);
+    lossHintPct_.store(pct, std::memory_order_relaxed);
+    qCInfo(lcAudio) << "opus loss hint ->" << pct << "%";
 }
 
 void AudioPipeline::analyse(const int16_t* pcm, int n)
@@ -324,6 +347,7 @@ AudioPipeline::Stats AudioPipeline::stats() const
     s.lbrr = enc_.lbrrEnabled();
     s.bitrateKbps = bitrate_.load() / 1000;
     s.bitrateChanges = bitrateChanges_.load();
+    s.lossHintPct = lossHintPct_.load();
     if (io_) {
         s.deviceLatencyMs = io_->deviceLatencyMs();
         s.device = io_->description();
@@ -335,7 +359,7 @@ QString AudioPipeline::format(const Stats& s)
 {
     return QStringLiteral("audio tx %1 frames | rx %2 dec %3 conceal %4 (dred %5 fec %6 plc %7) underrun %8 late %9 drop %10\n"
                           "jb target %11 ms level %12 ms jitter p95 %13 ms | latency avg %14 ms p95 %15 ms (+%16 ms device)\n"
-                          "out %17 dBFS tone %18% | %19 | opus %28 kbps (changes %29) fec %20\n"
+                          "out %17 dBFS tone %18% | %19 | opus %28 kbps (changes %29) fec %20 loss hint %30%\n"
                           "device cb %21 frames %22-%23 max gap %24 ms late %25 | late-after-wait %26 | drift-comp %27 ppm")
         .arg(s.framesSent)
         .arg(s.jb.received)
@@ -366,7 +390,8 @@ QString AudioPipeline::format(const Stats& s)
         .arg(s.jb.lateAfterWait)
         .arg(qRound(s.driftPpm))
         .arg(s.bitrateKbps)
-        .arg(s.bitrateChanges);
+        .arg(s.bitrateChanges)
+        .arg(s.lossHintPct);
 }
 
 } // namespace p2p::audio

@@ -26,7 +26,7 @@ No webrtc-audio-processing formula (AEC is parked anyway). Same presets; Qt pick
 
 ## Build / run / test
 ```sh
-cmake --preset dev && cmake --build --preset dev && ctest --preset dev   # 9 suites
+cmake --preset dev && cmake --build --preset dev && ctest --preset dev   # 11 suites
 tools/build-opus-dred.sh        # optional: libopus 1.6.1 (+ upstream DRED fixes in tools/patches) with DRED into build/third_party/opus
                                 # (CMake picks it up; clear cache with -U 'OPUS*' -U '__pkg_config_checked_OPUS')
 ./build/dev/p2pcall --instance 1 --video-source camera
@@ -104,6 +104,21 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       libopus 1.6.1 (synthetic voiced signal): LBRR 48 kbps → ~44.5 kbps payload, single losses
       only; DRED 48 kbps → ~51 kbps, bursts ≤ 70 ms; DRED 64 kbps → ~69 kbps, ≥ 100 ms; (c) validate NACK/FEC
       under real delay with `netem.sh on wan` (needs sudo).
+      **Loss-adaptive LBRR hint** (`LossHintController`, `audio_rate.h`): the Opus loss hint was fixed
+      at 10%. Measured (`test_opus_loss`, offline encode → seeded loss → conceal, libopus 1.6.1): above
+      5% libopus narrows the bandwidth until LBRR fits, so at 24 kbps (rate controller step) 10% meant
+      wideband on every link; 1–3% keeps fullband and still adds LBRR at ≥ 32 kbps; 4–6% is a trap
+      (32 kbps: no LBRR at 4–5%, wideband at 6%). Now: clean (CC loss < 2%, back below 1% after 5 s)
+      → 2%; lossy → max(10%, loss), ≤ 25%, up at once, down after 5 s. Starts at 10%. LBRR only.
+      Results: 24 kbps clean 0% → 81% fullband packets; 32–48 kbps clean: LBRR/fullband unchanged
+      (78%/73%); 5% loss unchanged; 20% loss lost-frame segSNR 48 kbps 7.14 → 7.32 dB, 16 kbps 2.81 →
+      3.30 dB. Clean-link cost: at 24 kbps the first losses before feedback (~250 ms) get PLC, not LBRR.
+      DRED keeps the fixed 10%: < 5% gives DRED no bits (0/94 burst frames recovered at 3%), 20%
+      narrows 48 kbps to wideband for 94/94 vs 90/94. DRED also works in restricted-lowdelay (90/94,
+      lookahead 2.5 vs 6.5 ms) — an option for (b), not adopted. Conceal now parses DRED once per
+      packet (4-frame burst: 4 → 1 parses; parse ~25 µs vs ~250 µs DRED synthesis per frame, so ~7%).
+      Not done: burst-driven LBRR↔DRED switching (segSNR can't rank DRED; that is (b)), SIGNAL_AUTO
+      (no system-audio capture yet). `P2P_OPUS_REPORT=1 test_opus_loss` prints the full sweeps.
 - [x] **6 Congestion control** — design above. Results (pattern 720p30, max 8 Mbps, loopback):
       no limit → stays at max, no pacing, no switches, capture→decoded ~8 ms; `--sim-rate 3000
       --sim-delay 10` → settles at the 1.9 Mbps 720p rung (probes 2.7, backs off), p95 64 ms;

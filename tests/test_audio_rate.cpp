@@ -3,6 +3,7 @@
 #include <QTest>
 
 using p2p::audio::AudioRateController;
+using p2p::audio::LossHintController;
 
 namespace {
 constexpr int64_t kOverhead = 57'600; // 72-byte headers at 100 packets/s
@@ -92,6 +93,74 @@ private slots:
         r.update(5'000'000, kVideoMin, kSec);
         QVERIFY(r.update(5'000'000, kVideoMin, 3 * kSec));
         QCOMPARE(r.bitrate(), 36'000);
+    }
+
+    // ---------------------------------------------------------------- loss hint
+
+    void lossHintStartsLossyAndSettlesCleanAfterTheHold()
+    {
+        LossHintController h({});
+        QCOMPARE(h.hint(), 10);
+        QVERIFY(h.lossy());
+        // Clean link: 10% until the clean reading has held for 5 s.
+        int64_t t = 0;
+        for (; t < 5 * kSec; t += 100'000) QVERIFY(!h.update(0.0, t));
+        QCOMPARE(h.hint(), 10);
+        QVERIFY(h.update(0.0, t));
+        QCOMPARE(h.hint(), 2);
+        QVERIFY(!h.lossy());
+    }
+
+    void lossHintRisesAtOnceAndNeverSitsInTheTrapBand()
+    {
+        LossHintController h({});
+        for (int64_t t = 0; t <= 5 * kSec; t += 100'000) h.update(0.0, t);
+        QCOMPARE(h.hint(), 2);
+        // Any loss of 2% or more goes straight to the lossy minimum (never 4-6%).
+        QVERIFY(h.update(0.03, 6 * kSec));
+        QCOMPARE(h.hint(), 10);
+        QVERIFY(h.update(0.183, 6 * kSec + 100'000));
+        QCOMPARE(h.hint(), 19);
+        QVERIFY(h.update(0.6, 6 * kSec + 200'000));
+        QCOMPARE(h.hint(), 25); // cap
+    }
+
+    void lossHintHysteresis()
+    {
+        LossHintController h({});
+        QVERIFY(h.update(0.2, 0));
+        QCOMPARE(h.hint(), 20);
+        // One point lower: within the dead band, never moves.
+        for (int64_t t = 0; t < 10 * kSec; t += 100'000) QVERIFY(!h.update(0.19, t));
+        // Lower for a while, but interrupted: the hold restarts.
+        int64_t t = 10 * kSec;
+        for (int i = 0; i < 40; ++i, t += 100'000) h.update(0.12, t);
+        h.update(0.2, t);
+        for (int i = 0; i < 40; ++i, t += 100'000) QVERIFY(!h.update(0.12, t));
+        QCOMPARE(h.hint(), 20);
+        for (int i = 0; i < 20; ++i, t += 100'000) h.update(0.12, t);
+        QCOMPARE(h.hint(), 12);
+        // 1.5%: below the entry threshold but above the exit one: stays lossy.
+        for (int i = 0; i < 100; ++i, t += 100'000) h.update(0.015, t);
+        QCOMPARE(h.hint(), 10);
+        QVERIFY(h.lossy());
+        // Below 1% for 5 s: clean.
+        for (int i = 0; i < 51; ++i, t += 100'000) h.update(0.005, t);
+        QCOMPARE(h.hint(), 2);
+        // 1.5% from clean doesn't re-enter; 2% does.
+        QVERIFY(!h.update(0.015, t));
+        QVERIFY(h.update(0.02, t));
+        QCOMPARE(h.hint(), 10);
+    }
+
+    void lossHintCustomLossyMinimum()
+    {
+        LossHintController::Config c;
+        c.lossyPct = 15;
+        LossHintController h(c);
+        QCOMPARE(h.hint(), 15);
+        QVERIFY(!h.update(0.05, 0));
+        QCOMPARE(h.hint(), 15);
     }
 };
 

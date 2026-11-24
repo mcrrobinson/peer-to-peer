@@ -176,6 +176,8 @@ private slots:
               (unsigned long long)sent.simDropped, (unsigned long long)s.jb.concealed,
               (unsigned long long)s.concealDred, (unsigned long long)s.concealFec,
               (unsigned long long)s.concealPlc, s.toneFraction);
+        // The sender's LBRR loss hint follows the measured ~10% up.
+        QTRY_VERIFY_WITH_TIMEOUT(a->mediaSession()->audioStats().lossHintPct > 10, 5000);
         a->hangup();
         QTRY_COMPARE(b->state(), State::Idle);
     }
