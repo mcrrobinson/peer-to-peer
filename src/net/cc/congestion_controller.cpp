@@ -214,8 +214,10 @@ void CongestionController::control(int64_t nowUs, uint64_t newLost, uint64_t new
 int64_t CongestionController::pacingBps(int64_t nowUs) const
 {
     if (lastCongestionUs_ == 0 || nowUs - lastCongestionUs_ > kPacingHoldUs) return 0;
-    return int64_t(target_ * 1.5);
+    return pacingRateBps();
 }
+
+int64_t CongestionController::pacingRateBps() const { return int64_t(target_ * 1.5); }
 
 CongestionController::Stats CongestionController::stats(int64_t nowUs) const
 {

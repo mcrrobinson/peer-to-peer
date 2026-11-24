@@ -372,7 +372,16 @@ void MediaTransport::simLoop()
 void MediaTransport::refreshPacing(int64_t now)
 {
     // ccMutex_ held.
-    pacingBps_.store(ccEnabled_ ? cc_.pacingBps(now) : 0, std::memory_order_relaxed);
+    int64_t rate = ccEnabled_ ? cc_.pacingBps(now) : 0;
+    if (ccEnabled_ && rate == 0 && paceAlways_ > 0) rate = cc_.pacingRateBps();
+    pacingBps_.store(rate, std::memory_order_relaxed);
+}
+
+void MediaTransport::setPaceAlways(bool on)
+{
+    std::lock_guard l(ccMutex_);
+    paceAlways_ = std::max(0, paceAlways_ + (on ? 1 : -1));
+    refreshPacing(nowUs());
 }
 
 void MediaTransport::maybeSendFeedback(int64_t now)
@@ -402,7 +411,9 @@ int64_t MediaTransport::streamBps(uint8_t streamId) const
 cc::CongestionController::Stats MediaTransport::ccStats() const
 {
     std::lock_guard l(ccMutex_);
-    return cc_.stats(nowUs());
+    auto s = cc_.stats(nowUs());
+    s.pacingBps = pacingBps_.load(std::memory_order_relaxed); // what the pacer actually does
+    return s;
 }
 
 void MediaTransport::recvLoop()

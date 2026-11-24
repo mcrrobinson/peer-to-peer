@@ -79,6 +79,13 @@ struct FecPolicyInput {
     bool nack = true;      // the sender resends on request
 };
 double fecPolicyRate(const FecPolicyInput& in);
+// Does the policy give P frames more parity than the loss-only rate (the
+// repair takes longer than a frame interval)? That parity rides on top of
+// each frame, and unpaced (the controller paces only after a congestion
+// signal) the frame + parity burst reaches the bottleneck ahead of audio,
+// which is never paced: audio's delay variation, and so the jitter buffer,
+// grows. The sender paces while this holds.
+bool fecPolicyAddsParity(const FecPolicyInput& in);
 
 // The receiver's loss timing for a media-path RTT: NACK spacing / tries and
 // how long a hole may hold up decoding before the frame counts as lost.
@@ -168,6 +175,9 @@ private:
     double fecCap_ = 1.0; // auto FEC may only use the budget left above the current rung
     int64_t lastEncodeUs_ = 0;
     int64_t frameGapUs_ = 0; // EWMA of the gap between encoded frames (sources may run below their fps)
+    int64_t paceForFecUntilUs_ = 0; // pace while the FEC policy adds parity (and a moment after)
+    std::atomic<bool> pacingForFec_{false};
+    void setPaceForFec(bool on);
     uint32_t frameId_ = 0;
     WindowFecEncoder windowFec_;
     std::atomic<bool> forceKeyframe_{true};

@@ -88,6 +88,13 @@ double fecPolicyRate(const FecPolicyInput& in)
     return std::min(important ? 0.6 : 0.5, base * scale);
 }
 
+bool fecPolicyAddsParity(const FecPolicyInput& in)
+{
+    FecPolicyInput p = in;
+    p.keyframe = p.recovery = false;
+    return fecPolicyRate(p) > autoFecRate(p.loss, false);
+}
+
 ReceiverTiming receiverTiming(int64_t rttUs)
 {
     const int64_t rtt = std::max<int64_t>(rttUs, 0);
@@ -256,7 +263,13 @@ void VideoSendStream::stop()
         source_.reset();
     }
     running_ = false;
+    setPaceForFec(false);
     FrameHub::instance().clear(previewName_);
+}
+
+void VideoSendStream::setPaceForFec(bool on)
+{
+    if (pacingForFec_.exchange(on) != on) transport_.setPaceAlways(on);
 }
 
 bool VideoSendStream::openEncoder(const Rung& r, int fps)
@@ -429,13 +442,20 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     fecIn.frameUs = frameGapUs_ ? frameGapUs_ : 1'000'000 / fps;
     // Fragments go out at the pacing rate; unpaced, assume a bottleneck of
     // ~3x the media rate (a faster link only makes resends quicker).
-    {
-        const int64_t pacing = transport_.ccStats().pacingBps;
-        const double sendBps = pacing > 0 ? double(pacing) : 3.0 * rung.kbps * 1000.0;
-        fecIn.packetUs = sendBps > 0 ? int64_t(double(net::wire::kMaxPayload) * 8e6 / sendBps) : 0;
-    }
+    auto packetUs = [](double bps) { return bps > 0 ? int64_t(double(net::wire::kMaxPayload) * 8e6 / bps) : 0; };
+    const int64_t pacing = transport_.ccStats().pacingBps;
+    fecIn.packetUs = packetUs(pacing > 0 ? double(pacing) : 3.0 * rung.kbps * 1000.0);
     fecIn.recovery = recovering;
     fecIn.nack = cfg_.nack;
+    // Pace while the policy adds parity (see fecPolicyAddsParity), held 3 s
+    // over a dip in the loss estimate. Decided as if unpaced: pacing's
+    // slower packets lengthen the repair estimate and would keep it on.
+    if (cc && (cfg_.fec != VideoStreamConfig::Fec::Off && cfg_.fec != VideoStreamConfig::Fec::Fixed)) {
+        FecPolicyInput unpaced = fecIn;
+        unpaced.packetUs = packetUs(3.0 * rung.kbps * 1000.0);
+        if (fecPolicyAddsParity(unpaced)) paceForFecUntilUs_ = now + 3'000'000;
+    }
+    setPaceForFec(now < paceForFecUntilUs_);
     const bool ok = encoder_->encode(*in, key, [&](const uint8_t* data, size_t size, bool isKey) {
         fecIn.keyframe = isKey;
         const double autoRate = std::min(fecPolicyRate(fecIn), fecCap_);

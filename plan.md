@@ -303,6 +303,23 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       main and branch alike; `videoNackRecoversLoss` (FEC off, so not this policy) p95 and
       `congestionControlAdaptsToBottleneck` timeouts intermittent on the branch; all passed in
       a quieter run. Not validated on a real link yet.
+      Real call (2026-11-24, 6 runs/side): dsl 2 Mbps/20 ms/2% camera p95 118 → 106 ms but audio
+      playout 81 → 88 ms (jitter p95 14 → 19–25), parity +45%; wan 4 Mbps/40 ms fine. Cause: the
+      extra parity rides on each frame (VideoToolbox output is scene-limited, so it doesn't displace
+      data), video is unpaced unless the controller saw congestion in the last 10 s (rare once a
+      camera undershooting its rung leaves it app limited), and audio (`send()`, never paced) queues
+      behind the frame + parity burst at the bottleneck. Fix: `fecPolicyAddsParity` (P frames above
+      the loss-only rate, decided with the unpaced packet time so pacing can't latch it) → the
+      stream calls `MediaTransport::setPaceAlways` (ported from 1e7058e, now counted per caller) for
+      3 s; never on LAN. `test_congestion` `cameraFecPacingAndAudio`: real controller + ladder +
+      Hybrid FEC plan + NACK, audio jitter-buffer model, 4 seeds × 25 s, main → policy → paced:
+      | case                  | audio jitter buffer ms | audio late %       | camera p95/p99 ms             |
+      | dsl, 0.6x rung        | 14.2 → 12.1 → 7.0      | 2.38 → 2.29 → 0.10 | 36/65 → 32/39 → 32/35         |
+      | dsl, scene-limited    | 18.6 → 20.3 → 13.1     | 2.77 → 2.91 → 1.22 | 39/44 → 39/44 → 39/43         |
+      | wan, 0.6x rung        | 10.3 → 9.0 → 4.1       | 1.31 → 1.63 → 0.00 | 51/94 → 48/51 → 49/51         |
+      | wan, scene-limited    | 16.9 → 19.8 → 11.5     | 2.51 → 2.76 → 0.90 | 58/96 → 58/59 → 59/60         |
+      | dsl / wan, on rung    | ≈ 21 / 20 all three (link kept full, controller paces anyway) | 56/101 → 48/81 / 93/135 → 69/102 |
+      The sim doesn't reproduce dsl worse / wan fine in the real call (both worsen when scene-limited).
     - WebRTC A/B (`tools/webrtc_ab/`: Chrome loopback page — two RTCPeerConnections, host UDP,
       stock settings — sending a 1920x1080 canvas redrawn at 60 fps that flashes like
       `--video-source flash`, switch times on CLOCK_MONOTONIC via a local server, so

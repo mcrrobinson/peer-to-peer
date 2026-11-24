@@ -356,6 +356,16 @@ private slots:
         FecPolicyInput noNack = input(0.02, 2'000, 30);
         noNack.nack = false;
         QCOMPARE(fecPolicyRate(noNack), autoFecRate(0.02, false));
+        // The sender paces while P frames get more than the loss-only rate:
+        // not on LAN (keyframes' parity doesn't count), not without loss or
+        // NACK, yes once the repair takes longer than a frame interval.
+        QVERIFY(!fecPolicyAddsParity(input(0.01, 2'000, 30, true)));
+        QVERIFY(!fecPolicyAddsParity(input(0.02, 2'000, 30)));
+        QVERIFY(!fecPolicyAddsParity(input(0.001, 80'000, 30)));
+        QVERIFY(!fecPolicyAddsParity(noNack));
+        QVERIFY(fecPolicyAddsParity(input(0.02, 20'000, 30)));
+        QVERIFY(fecPolicyAddsParity(input(0.02, 40'000, 30, false, false, 2'900))); // dsl
+        QVERIFY(fecPolicyAddsParity(input(0.01, 80'000, 30)));
     }
 
     // LAN, 1% random loss: NACK alone repairs every P frame well inside a
