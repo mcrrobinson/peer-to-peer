@@ -420,8 +420,9 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
             720p pattern: −3.2 dB at 2 Mbps (36.4 → 33.2), −0.2 at 4 Mbps; smooth 300 kbps −2.6 dB
             and more RC frame drops. Calls (no NACK/FEC, 5% loss, layers on from the first loss, 10
             runs each, loaded machine): recovery requests 21.9 → 28.1, keyframes 1.6 → 2.5, PLIs
-            0.5 → 1.4, p95 67 → 55 ms (noise). Net loss: the code stays, off
-            (`kTemporalLayersOnLoss`). Pre-existing, seen on main too under load (~20 on 8 cores):
+            0.5 → 1.4, p95 67 → 55 ms (noise). Net loss: code and tests removed again (kept in
+            b3f35d7 on `feat/temporal-layer-droppable-frames` as a starting point; relies on VT's
+            IsDependedOnByOthers, already wrong once). Pre-existing, seen on main too under load (~20 on 8 cores):
             `congestionControlStaysOutOfTheWayOnLan` gets NACKs on a lossless loopback.
 
 Also outstanding: active A/V sync (latencies are reported only); the AV1 software encoder bug below.

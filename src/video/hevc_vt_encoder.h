@@ -24,9 +24,6 @@ namespace p2p::video {
 // otherwise a keyframe. Measured on an M3: decodes bit-identical to a full
 // decode, ~1.15-1.3x an ordinary frame.
 //
-// Optional temporal layers (setTemporalLayers): every other frame is
-// droppable, so the receiver can skip it when it is lost.
-//
 // Low-latency rate control drops whole frames when content won't fit the
 // target; a dropped frame produces no output (and no frame id is used).
 class HevcVtEncoder {
@@ -35,7 +32,6 @@ public:
         int width = 1920, height = 1080, fps = 60;
         int bitrateKbps = 12000;
         Colour colour = Colour::Bt709Limited;
-        bool temporalLayers = false; // from the start (see setTemporalLayers)
     };
     using Output = std::function<void(const uint8_t* data, size_t size, bool keyframe)>;
 
@@ -56,9 +52,6 @@ public:
     bool encode(const VideoFrame& f, uint32_t id, bool forceKeyframe, const Output& out);
     // Frames back from the last encoded frame to its reference (0: keyframe).
     int lastRefBack() const;
-    // The last encoded frame is in the top temporal layer: no later frame
-    // predicts from it.
-    bool lastDroppable() const;
     // The receiver has decoded frame |goodId| and lost what came after: the
     // next frame refreshes from an LTR at or before |goodId| (lastRefBack()
     // then counts back to the newest of them). False if there is none since
@@ -67,12 +60,6 @@ public:
     // New target from the next frame on, without a keyframe (the output
     // follows within about a second).
     void setBitrateKbps(int kbps);
-    // Two temporal layers from the next frame on (no keyframe): every other
-    // frame is droppable -- nothing predicts from it (lastDroppable()) --
-    // and the others predict from 2 frames back. Costs compression: at the
-    // same rate, measured on the 720p test pattern, -0.2 dB at 4 Mbps,
-    // -3 dB at 2 Mbps.
-    void setTemporalLayers(bool on);
     // Frames the rate control dropped so far.
     uint64_t droppedFrames() const;
 

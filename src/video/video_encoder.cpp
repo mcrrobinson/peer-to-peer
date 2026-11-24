@@ -114,22 +114,6 @@ int VideoEncoder::refBack() const
     return d->lastKey ? 0 : 1;
 }
 
-bool VideoEncoder::droppable() const
-{
-#ifdef __APPLE__
-    if (d->vt) return d->vt->lastDroppable();
-#endif
-    return false;
-}
-
-void VideoEncoder::setTemporalLayers(bool on)
-{
-#ifdef __APPLE__
-    if (d->vt) d->vt->setTemporalLayers(on);
-#endif
-    (void)on;
-}
-
 bool VideoEncoder::recoverFrom(uint32_t goodFrameId)
 {
 #ifdef __APPLE__

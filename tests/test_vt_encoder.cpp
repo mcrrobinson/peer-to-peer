@@ -3,7 +3,6 @@
 // with FFmpeg's software HEVC decoder. Pattern frames only -- never opens
 // the camera. Skips without a hardware HEVC encoder.
 #include "video/cv_image.h"
-#include "video/hevc_vt_encoder.h"
 #include "video/video_decoder.h"
 #include "video/video_encoder.h"
 
@@ -14,7 +13,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <random>
 
 using namespace p2p::video;
 
@@ -269,8 +267,7 @@ private slots:
                     bits.insert(bits.end(), d, d + n);
                     keyframes += k;
                     if (id == 40) refBackAt40 = enc.refBack();
-                    // The previous frame, or the one before it (temporal layers).
-                    if (id != 40 && !k) QVERIFY(enc.refBack() == 1 || enc.refBack() == 2);
+                    if (id != 40 && !k) QCOMPARE(enc.refBack(), 1);
                 },
                 id));
             QVERIFY2(!bits.empty(), "frame dropped by the rate control");
@@ -343,166 +340,6 @@ private slots:
         }
         qInfo("%d recoveries, %d keyframes, %d frames compared", recoveries, keyframes, compared);
         QCOMPARE(keyframes, 1);
-    }
-
-    // A receiver on a lossy path (packets lost, seeded), with no NACK
-    // or FEC: it decodes a frame whose reference (refBack) it decoded, and
-    // otherwise asks to recover from the last frame it decoded (answered 3
-    // frames later, as a round trip would). Temporal layers (switched on at
-    // frame 10 and off at 280, live) make every other frame droppable:
-    // losing one needs no recovery at all. Every frame it decodes must
-    // match a decoder that saw everything.
-    void lostDroppableFramesNeedNoRecovery()
-    {
-        VideoEncoder enc;
-        if (!openNative(enc, 640, 360, 1000)) QSKIP("no native VideoToolbox HEVC encoder");
-        VideoDecoder full, lossy;
-        QString why;
-        QVERIFY(full.init(p2p::media::Codec::HEVC, false, &why));
-        QVERIFY(lossy.init(p2p::media::Codec::HEVC, false, &why));
-        // 3% packet loss; a frame is lost if any of its ~1100-byte packets
-        // is (bigger frames are hit more often: base-layer frames are).
-        std::mt19937 rng(7);
-        std::bernoulli_distribution losePacket(0.03);
-        auto lose = [&](size_t bytes) {
-            bool lost = false;
-            for (size_t p = 0; p < (bytes + 1099) / 1100; ++p) lost |= losePacket(rng);
-            return lost;
-        };
-        std::vector<bool> decoded;
-        uint32_t lastGood = 0, id = 0;
-        int64_t requestAt = -1, lastRequest = -100;
-        bool stalled = false, forceKey = true;
-        int losses = 0, droppableLosses = 0, requests = 0, frozen = 0, shown = 0, mismatches = 0, keyframes = 0;
-        int droppable = 0, encoded = 0, badRefBack = 0, droppableOutside = 0;
-        for (int n = 0; n < 300; ++n) {
-            if (n == 10 || n == 280) enc.setTemporalLayers(n == 10);
-            VideoFrame f;
-            f.allocate(640, 360);
-            pattern(f, n);
-            if (requestAt >= 0 && int64_t(id) >= requestAt) {
-                if (!enc.recoverFrom(lastGood)) forceKey = true;
-                requestAt = -1;
-            }
-            std::vector<uint8_t> bits;
-            bool key = false, drop = false;
-            int refBack = 0;
-            QVERIFY(enc.encode(
-                f, forceKey,
-                [&](const uint8_t* d, size_t sz, bool k) {
-                    bits.insert(bits.end(), d, d + sz);
-                    key |= k;
-                    refBack = enc.refBack();
-                    drop = enc.droppable();
-                },
-                id));
-            if (bits.empty()) continue; // dropped by the rate control: no frame id used
-            forceKey = false;
-            ++encoded;
-            keyframes += key;
-            droppable += drop;
-            if (drop && (n < 10 || n >= 280)) ++droppableOutside;
-            if (!key && (refBack < 1 || uint32_t(refBack) > id)) ++badRefBack;
-            const uint32_t me = id++;
-            decoded.push_back(false);
-            bool err = false;
-            auto a = full.decode(bits.data(), bits.size(), &err);
-            QVERIFY(a && !err);
-            if (me > 0 && lose(bits.size())) {
-                ++losses;
-                droppableLosses += drop;
-                continue;
-            }
-            const bool decodable = key || (refBack >= 1 && uint32_t(refBack) <= me && decoded[me - uint32_t(refBack)]);
-            if (!decodable) {
-                ++frozen;
-                // First sight of a loss, or the answer got lost too: ask (again).
-                if ((!stalled || int64_t(me) - lastRequest >= 6) && requestAt < 0) {
-                    ++requests;
-                    requestAt = int64_t(me) + 3;
-                    lastRequest = int64_t(me);
-                }
-                stalled = true;
-                continue;
-            }
-            auto b = lossy.decode(bits.data(), bits.size(), &err);
-            QVERIFY(b && !err);
-            QVERIFY(a->ensureCpu() && b->ensureCpu());
-            mismatches += a->data != b->data;
-            decoded[me] = true;
-            lastGood = me;
-            stalled = false;
-            ++shown;
-        }
-        qInfo("%d frames, %d droppable; %d lost (%d droppable): %d recovery requests, %d frames frozen, %d shown, "
-              "%d keyframes, %d mismatches",
-              encoded, droppable, losses, droppableLosses, requests, frozen, shown, keyframes, mismatches);
-        QCOMPARE(mismatches, 0);
-        QCOMPARE(badRefBack, 0);
-        QCOMPARE(droppableOutside, 0);
-        QCOMPARE(keyframes, 1); // switching layers needs none, nor did any recovery
-        // Half the frames droppable (rate-control drops shift the pattern a
-        // little); only the loss of a referenced frame costs a request.
-        QVERIFY2(droppable >= (encoded - 30) * 2 / 5, qPrintable(QString::number(droppable)));
-        QVERIFY2(requests <= losses - droppableLosses, qPrintable(QString::number(requests)));
-    }
-
-    // What temporal layers cost: base-layer frames predict from 2 frames
-    // back. Same target, same pictures, with and without; luma PSNR of the
-    // decoded frames against the source (after the first second) and the
-    // bytes spent.
-    void temporalLayerCost_data()
-    {
-        QTest::addColumn<bool>("noisy");
-        QTest::addColumn<int>("kbps");
-        QTest::newRow("pattern 2000 kbps") << true << 2000;
-        QTest::newRow("pattern 4000 kbps") << true << 4000;
-    }
-    void temporalLayerCost()
-    {
-        QFETCH(bool, noisy);
-        QFETCH(int, kbps);
-        double psnr[2] = {}, kbit[2] = {};
-        int frames[2] = {}, measured[2] = {}, droppable[2] = {};
-        for (int tl = 0; tl < 2; ++tl) {
-            HevcVtEncoder enc;
-            HevcVtEncoder::Config c;
-            c.width = 1280;
-            c.height = 720;
-            c.fps = 30;
-            c.bitrateKbps = kbps;
-            c.temporalLayers = tl == 1;
-            QString why;
-            if (!enc.init(c, &why)) QSKIP("no native VideoToolbox HEVC encoder");
-            VideoDecoder dec;
-            QVERIFY(dec.init(p2p::media::Codec::HEVC, false, &why));
-            for (int n = 0; n < 150; ++n) {
-                VideoFrame f;
-                f.allocate(1280, 720);
-                noisy ? pattern(f, n) : smooth(f, n);
-                std::vector<uint8_t> bits;
-                QVERIFY(enc.encode(f, uint32_t(frames[tl]), n == 0,
-                                   [&](const uint8_t* d, size_t sz, bool) { bits.insert(bits.end(), d, d + sz); }));
-                if (bits.empty()) continue;
-                bool err = false;
-                auto out = dec.decode(bits.data(), bits.size(), &err);
-                QVERIFY(out && !err && out->ensureCpu());
-                droppable[tl] += enc.lastDroppable();
-                if (n >= 30) {
-                    psnr[tl] += lumaPsnr(*out, f);
-                    kbit[tl] += double(bits.size()) * 8 / 1000;
-                    ++measured[tl];
-                }
-                ++frames[tl];
-            }
-        }
-        // Frames 30-149 = 4 s.
-        qInfo("%s %d kbps: without temporal layers %.2f dB at %.0f kbps, with %.2f dB at %.0f kbps (%d / %d frames "
-              "out of 150, %d droppable)",
-              noisy ? "pattern" : "smooth", kbps, psnr[0] / std::max(1, measured[0]), kbit[0] / 4,
-              psnr[1] / std::max(1, measured[1]), kbit[1] / 4, frames[0], frames[1], droppable[1]);
-        QCOMPARE(droppable[0], 0);
-        QVERIFY(droppable[1] >= frames[1] * 2 / 5);
     }
 
     // VideoToolbox decode (FFmpeg hwaccel): frames stay on the GPU as
