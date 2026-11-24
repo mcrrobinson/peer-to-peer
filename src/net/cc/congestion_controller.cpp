@@ -25,6 +25,12 @@ constexpr int64_t kRateWindowUs = 500'000;
 constexpr int64_t kPacingHoldUs = 10'000'000;
 constexpr int64_t kNearCongestionUs = 20'000'000;
 constexpr int64_t kPolicerHoldUs = 10'000'000;
+constexpr size_t kPolicerHistory = 8; // loss windows (2 s) the delivered rate is compared against
+constexpr double kPolicerQuiet = 0.03; // mean loss of the windows before it (random loss is steady)
+// The lossy window's acked rate vs the mean before it: a fade or random loss
+// takes the loss off what gets through (ratio 1 - loss), a policer passes its
+// rate whatever is offered (ratio ~1). Threshold 1 - loss/4.
+constexpr double kPolicerFlat = 0.25;
 constexpr double kCeGain = 1.0 / 16.0;
 constexpr int kEcnCe = 3;
 } // namespace
@@ -53,12 +59,14 @@ void CongestionController::onPacketSent(uint64_t pn, int64_t nowUs, size_t bytes
         if (r.startUs == 0) r.startUs = nowUs;
         r.bytes += bytes;
     }
-    // Every stream's window closes on time, sending or not, so one that
-    // stops falls to 0 instead of keeping its last rate.
-    for (auto& r : streamRate_) {
+    // A stream's window closes on its own packet; one that has been silent
+    // for two windows is closed by any packet, so a stopped stream falls to 0
+    // instead of keeping its last rate (and a sparse one isn't split up).
+    for (size_t i = 0; i < kStreams; ++i) {
+        auto& r = streamRate_[i];
         if (r.startUs == 0) continue;
         const int64_t dt = nowUs - r.startUs;
-        if (dt >= kRateWindowUs) {
+        if (dt >= (i == stream ? kRateWindowUs : 2 * kRateWindowUs)) {
             r.bps = int64_t(double(r.bytes) * 8e6 / double(dt));
             r.bytes = 0;
             r.startUs = nowUs;
@@ -132,6 +140,7 @@ void CongestionController::onFeedback(const TransportFeedback& fb, int64_t nowUs
         s->acked = true;
         ++newAcked;
         ++windowAcked_;
+        windowAckedBytes_ += s->bytes;
         if (e.ecn == kEcnCe) ++newCe;
         const int64_t owd = e.arrivalUs - s->sendUs;
         reportMinOwd = std::min(reportMinOwd, owd);
@@ -198,6 +207,10 @@ void CongestionController::onFeedback(const TransportFeedback& fb, int64_t nowUs
     if (nowUs - lossWindowStart_ >= kLossWindowUs) {
         const uint64_t total = windowAcked_ + windowLost_;
         windowLoss_ = total ? double(windowLost_) / double(total) : 0.0;
+        lossWindows_.emplace_back(int64_t(double(windowAckedBytes_) * 8e6 / double(nowUs - lossWindowStart_)),
+                                  windowLoss_);
+        windowAckedBytes_ = 0;
+        while (lossWindows_.size() > kPolicerHistory + 1) lossWindows_.pop_front();
         lossRate_ = windowLoss_ > lossRate_ ? windowLoss_ : 0.8 * lossRate_ + 0.2 * windowLoss_;
         windowAcked_ = windowLost_ = 0;
         lossWindowStart_ = nowUs;
@@ -242,11 +255,26 @@ void CongestionController::control(int64_t nowUs, uint64_t newLost, uint64_t new
         // policer, and what got through is its rate. Held there for a while:
         // probing above it only buys more loss. (App limited, delivered is
         // just the stream's rate and random loss would ratchet it down.)
+        // A policer's loss starts when the rate crosses it (random loss is
+        // there all along: the windows before must be near loss free), and
+        // it passes the same rate lossy or not (a fade cuts what gets
+        // through below the windows before it: delivered must be flat). Not
+        // lowered or renewed while held: a measurement taken under the cap
+        // would compound it.
         int64_t sentBps = 0;
+        double priorAcked = 0, priorLoss = 0;
         for (const auto& r : streamRate_) sentBps += r.bps;
-        if (windowLoss_ > 0.1 && q < tgt / 2 && deliveredBps_ > 0 && double(sentBps) > 0.8 * double(before)) {
+        const size_t prior = lossWindows_.empty() ? 0 : lossWindows_.size() - 1;
+        for (size_t i = 0; i < prior; ++i) {
+            priorAcked += double(lossWindows_[i].first) / double(prior);
+            priorLoss += lossWindows_[i].second / double(prior);
+        }
+        if (cfg_.policerCap && nowUs >= policerUntilUs_ && windowLoss_ > 0.1 && q < tgt / 2 && deliveredBps_ > 0 &&
+            double(sentBps) > 0.8 * double(before) && !lossWindows_.empty() && priorLoss < kPolicerQuiet &&
+            double(lossWindows_.back().first) >= (1.0 - kPolicerFlat * windowLoss_) * priorAcked) {
             policerBps_ = 0.9 * double(deliveredBps_);
             policerUntilUs_ = nowUs + kPolicerHoldUs;
+            ++st_.policerEvents;
             target_ = std::min(target_, policerBps_);
         }
         ++st_.lossEvents;

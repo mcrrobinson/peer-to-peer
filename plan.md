@@ -135,11 +135,25 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       minima of 10 s windows are tracked for 2 min; ≥ 6 windows each rising by a similar step (≥ 100 ppm)
       are drift, carried forward onto the base (cap 1000 ppm): +500 ppm → 5.62–5.64 Mbps from minute 2,
       estimate 500 ppm; skew ending → off within a window; a 6 → 3 Mbps decline over 2 min is not
-      mistaken for skew (0 ppm). Policer (> 10% loss, queue < target/2, sending ≥ 0.8× target): cap
-      0.9× delivered, no increase above it for 10 s. 3 Mbps policer: steady loss 5.9% → 0.5%, target
-      3.15 → 2.8 Mbps; first 5 s loss 17 → 15%. The send-rate gate matters: without it an app-limited
-      4 Mbps stream with 5% random loss was ratcheted to 0.94 Mbps (and `videoNackRecoversLoss` got a
-      rung switch + IDR). Per-stream send rates now expire (a stopped stream read its last rate forever).
+      mistaken for skew (0 ppm); 1-10 ms delay jitter (review) didn't break detection or falsely
+      trigger it. Costs: at +500 ppm ~3 ms of real queue is hidden (est 2.7 vs true 5.7 ms) and
+      minute 1 still runs at ~1.7 Mbps while the history builds; a false detection (needs 60 s of
+      steady monotone rise) hides up to skew × 30 s of real queue (≤ 30 ms at the cap). Per-stream
+      send rates now expire: a stream silent for 2 windows reads 0 (a stopped one read its last
+      rate forever), while a sparse one still closes on its own packets (1 fps share: 48 kbps
+      steady, closing on any packet read 0/96 kbps alternately).
+      Policer cap: tried, now behind `Config::policerCap` (default off). First version (> 10% loss,
+      queue < target/2, sending ≥ 0.8× target → cap 0.9× delivered, 10 s hold) took a 3 Mbps
+      policer's steady loss 5.9 → 0.5%, but ratcheted under fades (review, 20 ms delay: 6 Mbps with
+      300 ms/30% every 3 s → 0.56 vs 5.44 Mbps; 2 Mbps 250 ms/40% every 4 s 0.98 vs 1.82; 2 Mbps 8%
+      random → 0.30 floor vs 0.79). Fixed version (no lowering/renewing while held; window acked rate
+      ≥ (1 − loss/4) × mean of the previous 2 s; previous 2 s mean loss < 3%) is neutral on 10 of 14
+      fade/random rows but still loses 3–20% on 4 (6M 1 s/15% every 6 s 3.95 vs 4.29; 100M 3% random
+      + 300 ms/30% bursts 7.63 vs 9.48) and only finds 2 of 4 policers (3M/20 ms and 1.5M/20 ms
+      never: the old loss cuts keep ~7% loss going, which the random-loss gate can't tell from
+      random loss). Loss and rate alone don't separate a policer from fades well enough; without
+      the cap a policer costs ~6-8% loss that NACK recovers. `burstLossIsNotAPolicer` (14 rows,
+      90% floors) and `policerFindsRate` (4 rows) guard the default and report the cap.
       Dropped: SCReAMv2 asymmetric CE α (attack 1/8, decay 1/128) lowered 60 s L4S utilisation
       (6 Mbps 82.7 → 80.7%, 10 Mbps 73.5 → 71.9%); the frame bursts hitting the 2 ms step limit it, not α.
       Verified with real netem `bottleneck` + GUI (camera 1080p60 one way, pattern back):

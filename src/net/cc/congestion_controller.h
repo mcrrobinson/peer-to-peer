@@ -24,9 +24,8 @@ namespace p2p::net::cc {
 //    drains in ~400 ms. No further delay cut until that queue had time to
 //    drain (the signal lags the cut).
 //  * Loss: congestion only when it comes with queueing, or above 10%;
-//    random loss alone is left to NACK / FEC. Over 10% without a queue while
-//    sending at the target is a policer: the rate is capped at 0.9x delivered
-//    and not raised for 10 s.
+//    random loss alone is left to NACK / FEC. (An experimental policer cap,
+//    Config::policerCap, is off by default.)
 //  * Increase: fast (+50%/s) away from the last congestion point, slower
 //    (+12%/s) within 15% of it; held while the queue is above half the target and
 //    while the sender isn't using what it has (app limited).
@@ -43,6 +42,10 @@ public:
         int64_t maxBps = 12'500'000;
         int64_t startBps = 0;               // 0 = maxBps (LAN: start high)
         int64_t queueDelayTargetUs = 10'000;
+        // Experimental, off: cap at a policer detected from heavy loss without
+        // a queue. Loss and rate alone don't tell a policer from fades or
+        // random loss reliably enough (plan.md, congestion control (h)).
+        bool policerCap = false;
     };
     struct Stats {
         int64_t targetBps = 0, pacingBps = 0, deliveredBps = 0;
@@ -51,7 +54,7 @@ public:
         double ceAlpha = 0;
         double skewPpm = 0;       // receiver clock drift being compensated (0 = none seen)
         uint64_t acked = 0, lost = 0, spuriousLost = 0, ceMarked = 0, reports = 0;
-        uint64_t delayEvents = 0, lossEvents = 0, ceEvents = 0;
+        uint64_t delayEvents = 0, lossEvents = 0, ceEvents = 0, policerEvents = 0;
     };
     static constexpr int kStreams = 4;
 
@@ -115,6 +118,8 @@ private:
     double lastCongestionBps_ = 0;
     double policerBps_ = 0;                               // ceiling after heavy loss without a queue
     int64_t policerUntilUs_ = 0;
+    std::deque<std::pair<int64_t, double>> lossWindows_;  // (acked rate, loss) of the last loss windows
+    uint64_t windowAckedBytes_ = 0;
 
     std::array<RateWindow, kStreams> streamRate_{};
     Stats st_;

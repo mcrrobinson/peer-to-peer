@@ -32,6 +32,9 @@ struct LinkSim {
         int64_t policerBps = 0;        // token-bucket policer before the queue (0 = none)
         int64_t policerBurstBytes = 15'000;
         int64_t appLimitBps = 0;       // the source never sends video above this (0 = follows the target)
+        int64_t lossBurstPeriodUs = 0; // periodic loss bursts (fades): every period, for burstLen,
+        int64_t lossBurstLenUs = 0;    // packets are lost with probability lossBurstRate
+        double lossBurstRate = 0.0;
         int fps = 60;
         CongestionController::Config cc;
     };
@@ -82,6 +85,11 @@ struct LinkSim {
         cc.onPacketSent(pn, now, bytes, stream);
         ++w.sent;
         if (cfg.randomLoss > 0 && std::uniform_real_distribution<>(0, 1)(rng) < cfg.randomLoss) {
+            ++lost;
+            return;
+        }
+        if (cfg.lossBurstPeriodUs > 0 && now % cfg.lossBurstPeriodUs < cfg.lossBurstLenUs &&
+            std::uniform_real_distribution<>(0, 1)(rng) < cfg.lossBurstRate) {
             ++lost;
             return;
         }
@@ -423,6 +431,7 @@ private slots:
     // A 4 Mbps source on a fat pipe with 5% random loss: some 250 ms windows
     // exceed 10% by chance. With the sender app limited that must not read
     // as a policer at the delivered rate (that would cut below the stream).
+    // Run with the experimental policer cap on: it guards its send-rate gate.
     void appLimitedRandomLossIsNotAPolicer()
     {
         LinkSim::Config c;
@@ -430,6 +439,7 @@ private slots:
         c.randomLoss = 0.05;
         c.appLimitBps = 4'000'000;
         c.cc.maxBps = 12'000'000;
+        c.cc.policerCap = true;
         LinkSim s(c);
         s.run(2'000'000);
         int64_t lowest = s.cc.targetBps();
@@ -466,25 +476,104 @@ private slots:
         QVERIFY2(maxAvgQueue < 15'000, qPrintable(QString::number(maxAvgQueue)));
     }
 
+    // Loss without a queue that is not a policer: periodic fades (Wi-Fi /
+    // cellular) and random loss. A regression floor (90% of the measured
+    // rate) for any loss-path change, e.g. a policer detector: the
+    // experimental Config::policerCap is run alongside and only reported (it
+    // loses up to 20% on some of these, see plan.md).
+    void burstLossIsNotAPolicer_data()
+    {
+        QTest::addColumn<int>("mbps");
+        QTest::addColumn<int>("periodMs");
+        QTest::addColumn<int>("burstMs");
+        QTest::addColumn<double>("burstRate");
+        QTest::addColumn<double>("randomLoss");
+        QTest::addColumn<double>("floorMbps");
+        QTest::newRow("6M 300ms/30% every 3s") << 6 << 3000 << 300 << 0.30 << 0.0 << 4.9;
+        QTest::newRow("2M 250ms/40% every 4s") << 2 << 4000 << 250 << 0.40 << 0.0 << 1.64;
+        QTest::newRow("100M 150ms/60% every 8s") << 100 << 8000 << 150 << 0.60 << 0.0 << 10.8;
+        QTest::newRow("6M 200ms/50% every 5s") << 6 << 5000 << 200 << 0.50 << 0.0 << 4.7;
+        QTest::newRow("6M 400ms/20% every 2s") << 6 << 2000 << 400 << 0.20 << 0.0 << 4.7;
+        QTest::newRow("6M 1s/15% every 6s") << 6 << 6000 << 1000 << 0.15 << 0.0 << 3.86;
+        QTest::newRow("2M 2% random") << 2 << 0 << 0 << 0.0 << 0.02 << 1.67;
+        QTest::newRow("2M 5% random") << 2 << 0 << 0 << 0.0 << 0.05 << 1.66;
+        QTest::newRow("2M 8% random") << 2 << 0 << 0 << 0.0 << 0.08 << 0.71;
+        QTest::newRow("2M 12% random") << 2 << 0 << 0 << 0.0 << 0.12 << 0.28;
+        QTest::newRow("6M 5% random") << 6 << 0 << 0 << 0.0 << 0.05 << 5.1;
+        QTest::newRow("6M 8% random") << 6 << 0 << 0 << 0.0 << 0.08 << 4.0;
+        QTest::newRow("2M 2% random + 250ms/40% every 4s") << 2 << 4000 << 250 << 0.40 << 0.02 << 1.59;
+        QTest::newRow("100M 3% random + 300ms/30% every 3s") << 100 << 3000 << 300 << 0.30 << 0.03 << 8.5;
+    }
+    void burstLossIsNotAPolicer()
+    {
+        QFETCH(int, mbps);
+        QFETCH(int, periodMs);
+        QFETCH(int, burstMs);
+        QFETCH(double, burstRate);
+        QFETCH(double, randomLoss);
+        QFETCH(double, floorMbps);
+        double avg[2] = {};
+        for (int cap = 0; cap < 2; ++cap) {
+            LinkSim::Config c;
+            c.rateBps = int64_t(mbps) * 1'000'000;
+            c.delayUs = 20'000;
+            c.randomLoss = randomLoss;
+            c.lossBurstPeriodUs = int64_t(periodMs) * 1000;
+            c.lossBurstLenUs = int64_t(burstMs) * 1000;
+            c.lossBurstRate = burstRate;
+            c.cc.maxBps = 12'000'000;
+            c.cc.policerCap = cap != 0;
+            LinkSim s(c);
+            s.run(10'000'000);
+            const auto w = s.run(60'000'000);
+            report(cap ? "  policer cap on" : "  default", s, w);
+            avg[cap] = w.avgTargetBps;
+        }
+        qInfo("%s: %.2f Mbps (policer cap on: %.2f)", QTest::currentDataTag(), avg[0] / 1e6, avg[1] / 1e6);
+        QVERIFY2(avg[0] > floorMbps * 1e6, qPrintable(QString::number(avg[0])));
+    }
+
     // A token-bucket policer drops what exceeds its rate without queueing,
-    // so the delay signal never fires; only the loss path can find the rate.
+    // so the delay signal never fires; only the loss path finds the rate.
+    // By default (no policer cap) loss is bounded (~6-8%, NACK recovers it)
+    // and the rate sits at the policer. The experimental cap is reported.
+    void policerFindsRate_data()
+    {
+        QTest::addColumn<int>("kbps");
+        QTest::addColumn<int>("delayMs");
+        QTest::newRow("3M 5ms") << 3000 << 5;
+        QTest::newRow("3M 20ms") << 3000 << 20;
+        QTest::newRow("1.5M 20ms") << 1500 << 20;
+        QTest::newRow("6M 10ms") << 6000 << 10;
+    }
     void policerFindsRate()
     {
-        LinkSim::Config c;
-        c.rateBps = 100'000'000;
-        c.delayUs = 5'000;
-        c.policerBps = 3'000'000;
-        c.cc.maxBps = 12'000'000;
-        LinkSim s(c);
-        report("policer 3M (first 5 s)", s, s.run(5'000'000));
-        const auto w = s.run(20'000'000);
-        report("policer 3M steady", s, w);
-        QVERIFY2(w.lossRate < 0.02, qPrintable(QString::number(w.lossRate)));
-        QVERIFY2(w.avgTargetBps > 0.85 * 3e6 && w.avgTargetBps < 1.05 * 3e6, qPrintable(QString::number(w.avgTargetBps)));
-        // The policer goes away: the hold ends and the rate climbs back.
-        s.cfg.policerBps = 0;
-        report("policer lifted (15 s)", s, s.run(15'000'000));
-        QVERIFY2(s.cc.targetBps() > 9'000'000, qPrintable(QString::number(s.cc.targetBps())));
+        QFETCH(int, kbps);
+        QFETCH(int, delayMs);
+        const double rate = kbps * 1e3;
+        double steadyLoss[2] = {}, steadyTarget[2] = {};
+        for (int cap = 0; cap < 2; ++cap) {
+            LinkSim::Config c;
+            c.rateBps = 100'000'000;
+            c.delayUs = int64_t(delayMs) * 1000;
+            c.policerBps = int64_t(rate);
+            c.cc.maxBps = 12'000'000;
+            c.cc.policerCap = cap != 0;
+            LinkSim s(c);
+            report(cap ? "  cap on, first 5 s" : "  default, first 5 s", s, s.run(5'000'000));
+            const auto w = s.run(20'000'000);
+            report(cap ? "  cap on, steady" : "  default, steady", s, w);
+            steadyLoss[cap] = w.lossRate;
+            steadyTarget[cap] = w.avgTargetBps;
+            s.cfg.policerBps = 0;
+            report(cap ? "  cap on, policer lifted (15 s)" : "  default, policer lifted (15 s)", s, s.run(15'000'000));
+            if (cap) continue;
+            QVERIFY2(w.lossRate < 0.10, qPrintable(QString::number(w.lossRate)));
+            QVERIFY2(w.avgTargetBps > 0.85 * rate && w.avgTargetBps < 1.15 * rate, qPrintable(QString::number(w.avgTargetBps)));
+            QVERIFY2(s.cc.targetBps() > 9'000'000, qPrintable(QString::number(s.cc.targetBps())));
+        }
+        qInfo("%s: steady loss %.2f%%, target %.2f Mbps (policer cap on: %.2f%%, %.2f Mbps)", QTest::currentDataTag(),
+              steadyLoss[0] * 100, steadyTarget[0] / 1e6, steadyLoss[1] * 100, steadyTarget[1] / 1e6);
     }
 
     // A stream that stops sending must not keep its last rate forever (the
@@ -503,6 +592,26 @@ private slots:
         qInfo("audio 2 s after stopping: %lld bps", (long long)cc.streamBps(0));
         QCOMPARE(cc.streamBps(0), int64_t(0));
         QVERIFY(cc.streamBps(1) > 900'000); // the live one is still measured
+    }
+
+    // A sparse stream (a static screen share at 1 fps: 5 packets a second)
+    // keeps a steady rate reading while other streams send in between.
+    void sparseStreamRateIsSteady()
+    {
+        CongestionController cc;
+        uint64_t pn = 1;
+        int64_t lo = INT64_MAX, hi = 0;
+        for (int64_t t = 1'000'000; t < 11'000'000; t += 10'000) {
+            cc.onPacketSent(pn++, t, 160, 0);
+            if (t % 1'000'000 == 0)
+                for (int i = 0; i < 5; ++i) cc.onPacketSent(pn++, t, 1200, 2);
+            if (t >= 4'000'000) {
+                lo = std::min(lo, cc.streamBps(2));
+                hi = std::max(hi, cc.streamBps(2));
+            }
+        }
+        qInfo("1 fps stream (48 kbps): reads %lld..%lld bps", (long long)lo, (long long)hi);
+        QVERIFY(lo > 30'000 && hi < 65'000);
     }
 
     void ladderShape()
