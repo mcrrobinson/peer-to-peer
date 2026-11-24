@@ -70,12 +70,20 @@ double autoFecRate(double loss, bool keyframe)
 
 double fecPolicyRate(const FecPolicyInput& in)
 {
+    constexpr double kNackOnlyMaxLoss = 0.015;
     const bool important = in.keyframe || in.recovery;
     const double base = autoFecRate(in.loss, important);
     if (!in.nack || in.srttUs <= 0 || in.frameUs <= 0 || base <= 0) return base;
-    const int64_t repairUs = in.srttUs * 3 / 2 + 4'000;
-    // Heavy loss also takes resends: keep FEC.
-    if (repairUs <= in.frameUs) return important || in.loss > 0.1 ? base : 0.0;
+    // The receiver asks after max(2 ms, 3 fragment gaps) of quiet; the
+    // request and resend take ~1.5 srtt (+4 ms slack) plus the resend's own
+    // send time. At low rates the gaps alone are 10-20 ms.
+    const int64_t packetUs = std::max<int64_t>(in.packetUs, 0);
+    const int64_t repairUs = in.srttUs * 3 / 2 + 4'000 + std::max<int64_t>(2'000, 3 * packetUs) + packetUs;
+    // NACK alone only while the repaired frame still lands within half a
+    // frame interval (no visible stall), and only at light loss: above
+    // ~1.5% (more so in bursts) resends get lost too and frames go
+    // unrepaired.
+    if (repairUs * 2 <= in.frameUs) return important || in.loss > kNackOnlyMaxLoss ? base : 0.0;
     const double scale = std::clamp(double(repairUs) / double(in.frameUs), 1.0, 3.0);
     return std::min(important ? 0.6 : 0.5, base * scale);
 }
@@ -411,7 +419,21 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     FecPolicyInput fecIn;
     fecIn.loss = lossEstimate_.load();
     fecIn.srttUs = rtt;
-    fecIn.frameUs = 1'000'000 / fps;
+    // The real gap to the next frame, not the source's nominal rate (screen
+    // share sends only on change).
+    if (lastEncodeUs_) {
+        const int64_t gap = std::clamp<int64_t>(now - lastEncodeUs_, 1'000, 1'000'000);
+        frameGapUs_ = frameGapUs_ ? (frameGapUs_ * 7 + gap) / 8 : gap;
+    }
+    lastEncodeUs_ = now;
+    fecIn.frameUs = frameGapUs_ ? frameGapUs_ : 1'000'000 / fps;
+    // Fragments go out at the pacing rate; unpaced, assume a bottleneck of
+    // ~3x the media rate (a faster link only makes resends quicker).
+    {
+        const int64_t pacing = transport_.ccStats().pacingBps;
+        const double sendBps = pacing > 0 ? double(pacing) : 3.0 * rung.kbps * 1000.0;
+        fecIn.packetUs = sendBps > 0 ? int64_t(double(net::wire::kMaxPayload) * 8e6 / sendBps) : 0;
+    }
     fecIn.recovery = recovering;
     fecIn.nack = cfg_.nack;
     const bool ok = encoder_->encode(*in, key, [&](const uint8_t* data, size_t size, bool isKey) {

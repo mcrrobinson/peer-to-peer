@@ -59,18 +59,21 @@ enum class VideoFeedback : uint8_t { PictureLoss = 1, Nack = 2, Recover = 3 };
 // get more because losing one costs a full refresh.
 double autoFecRate(double loss, bool keyframe);
 
-// The auto FEC rate for one frame, given what a NACK repair costs. A NACK
-// answer takes ~1.5 RTT (+ detection); when that fits inside one frame
-// interval (LAN) a repaired P frame is shown before the next one is due, so
-// P frames get no FEC and resends do the work. Keyframes and recovery
-// frames keep the loss rate (losing one costs another round trip or a
-// refresh). Above a frame interval the loss rate grows with the repair
-// time in frame intervals (x1..x3): each frame left to NACK then holds up
-// that many frames. Without NACK, or before an RTT is known: autoFecRate.
+// The auto FEC rate for one frame, given what a NACK repair costs. A repair
+// takes the receiver's detection (max(2 ms, 3 fragment gaps)), ~1.5 RTT and
+// the resend's send time, + 4 ms. When that is at most half a frame interval
+// (LAN at a few Mbps) and the loss is light (<= 1.5%), a repaired P frame is
+// shown before it would read as a stall, so P frames get no FEC and resends
+// do the work. Keyframes and recovery frames keep the keyframe rate (losing
+// one costs another round trip or a refresh). Above a frame interval the
+// loss rate grows with the repair time in frame intervals (x1..x3): each
+// frame left to NACK then holds up that many frames. Without NACK, or
+// before an RTT is known: autoFecRate.
 struct FecPolicyInput {
     double loss = 0;
     int64_t srttUs = 0;  // media-path RTT, 0 = unknown
-    int64_t frameUs = 0; // frame interval
+    int64_t frameUs = 0; // frame interval (measured, not nominal)
+    int64_t packetUs = 0; // send time of one full packet (pacing or bottleneck), 0 = bursts
     bool keyframe = false;
     bool recovery = false; // predicts from an older frame after a loss
     bool nack = true;      // the sender resends on request
@@ -163,6 +166,8 @@ private:
     VideoFrame scaledFrame_;
     double lastFecRate_ = 0;
     double fecCap_ = 1.0; // auto FEC may only use the budget left above the current rung
+    int64_t lastEncodeUs_ = 0;
+    int64_t frameGapUs_ = 0; // EWMA of the gap between encoded frames (sources may run below their fps)
     uint32_t frameId_ = 0;
     WindowFecEncoder windowFec_;
     std::atomic<bool> forceKeyframe_{true};

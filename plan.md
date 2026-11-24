@@ -265,33 +265,44 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       every frame at +72 ms p95. Also fixed: a stale call test that expected every loss to cost
       a keyframe (flaky since the native encoder recovers without one).
     - RTT-aware auto FEC (`fecPolicyRate`, 2026-11-24). Theory: the loss-only rate ignores what
-      a NACK repair costs. Repair ≈ 1.5 srtt + 4 ms; ≤ 1 frame interval (LAN) → P frames get no
-      FEC (resends land before the next frame is due; loss > 10% keeps FEC), keyframes and now
-      recovery frames keep the (keyframe) loss rate; above a frame interval the loss rate × repair
-      / frame interval, clamped ×1..×3, ≤ 50% (keyframes 60%); still capped by `fecCap_`. No RTT
-      yet or no NACK → `autoFecRate`. Receiver NACK/grace timing factored out unchanged
-      (`receiverTiming`). Test `test_fec_policy`: table + virtual-clock Monte Carlo (sender →
-      Gilbert-loss bottleneck at 3× media rate → real `FrameAssembler` + receiver timing →
-      NACK/Recover back, same loss on feedback; 30 fps, 60 s × 5 seeds; `P2P_FEC_SWEEP=1` for the
-      grid). Overhead = all bytes / plain frame bytes; late = shown > one-way + 50 ms or never.
-      | case (legacy → policy)        | overhead     | late %        | p95 / p99 ms        |
-      | 2 ms, 2 Mbps, 1% random       | 18.1 → 3.6   | 0.06 → 0.06   | 15/17 → 21/24       |
-      | 2 ms, 4 Mbps, 0.5% random     | 10.5 → 2.9   | 0.06 → 0.06   | 15/16 → 17/20       |
-      | 2 ms, 2 Mbps, 2% bursts of 3  | 20.2 → 5.2   | 0.97 → 1.03   | 15/27 → 16/26       |
-      | 2 ms, 60 fps, 4 Mbps, 1%      | 17.8 → 3.3   | 0 → 0         | 8/9 → 12/14         |
-      | 20 ms (any)                   | unchanged (×1.03 rounds to the same parity)        |
-      | 80 ms, 4 Mbps, 2% random      | 11.5 → 27.5  | 5.30 → 0.04   | 88/137 → 54/55      |
-      | 80 ms, 2 Mbps, 1% random      | 17.9 → 26.0  | 0.46 → 0.16   | 54/63 → 54/56       |
-      | 80 ms, 4 Mbps, 2% bursts of 3 | 13.5 → 29.4  | 12.1 → 6.0    | 133/167 → 94/135    |
-      | 80 ms, 2 Mbps, 0.5% random    | 17.9 → 17.9  | 0.04 → 0.18   | same parity; noise  |
-      Costs: on LAN every lossy P frame now waits for its resend (+4–6 ms p95 at 1–2% loss, still
-      < 1 frame interval); at 80 ms the extra parity comes out of the video budget
-      (budget / (1 + FEC)). Not done (from the idea): Gilbert burst fit from feedback runs and
-      excluding congestion drops (no burst signal at the sender; heuristic), early Recover in
-      parallel with the NACK (≤ ~5 unrepairable frames/min in the sim even with bursts, and a
-      recovery frame predicting from a frame older than ones the decoder has since decoded
-      relies on the encoder's references still being in the decoder's DPB). Not validated on a
-      real link yet.
+      a NACK repair costs. Repair = max(2 ms, 3 × packet send time) (receiver's hole detection)
+      + 1.5 srtt + one resend's send time + 4 ms; packet time from the pacing rate, unpaced 3×
+      the rung rate. Repair ≤ ½ frame interval and loss ≤ 1.5% → P frames get no FEC (the
+      repaired frame lands before it reads as a stall); keyframes and recovery frames keep the
+      keyframe rate; above a frame interval the loss rate × repair / frame interval, ×1..×3,
+      ≤ 50% (keyframes 60%); still capped by `fecCap_`. Frame interval = measured gap between
+      encoded frames (EWMA), not the source's nominal fps. No RTT yet / no NACK → `autoFecRate`.
+      Receiver NACK/grace timing factored out unchanged (`receiverTiming`). Review fix: the
+      first cut (repair = 1.5 srtt + 4 ms ≤ 1 frame, loss ≤ 10%) froze low-rate LANs (600 kbps
+      1%: 69 → 847 ms/min) and lost frames at 5–8% loss; those now keep the old FEC. Tried and
+      dropped: receiver grace/retry widened by the fragment gap (more freeze, mixed lost).
+      Test `test_fec_policy`: table + virtual-clock Monte Carlo (sender → Gilbert-loss
+      bottleneck at 3× media rate → real `FrameAssembler` + receiver timing → NACK/Recover back,
+      same loss on feedback; 30 fps; asserted LAN saving incl. freeze, LAN guard set (600 kbps,
+      1.5 Mbps, 2–8% random/bursty, 60 fps) ≈ old, 20 ms @ 60 fps, 80 ms; `P2P_FEC_SWEEP=1`
+      grid). Overhead = all bytes / plain frame bytes; late = shown > one-way + 50 ms or never;
+      freeze = display gaps > 1.5 frame intervals. 30 s × 10 seeds, legacy → policy:
+      | case                          | overhead    | late %       | freeze ms/min | p95/p99 ms    |
+      | 2 ms, 2 Mbps, 1% random       | 18.5 → 4.0  | 0.14 → 0.13  | 35 → 47       | 15/17 → 21/25 |
+      | 2 ms, 4 Mbps, 0.5% random     | 10.9 → 3.3  | 0.12 → 0.12  | 18 → 18       | 15/16 → 17/21 |
+      | 2 ms, 2 Mbps, 1% bursts of 3  | 19.3 → 4.0  | 0.33 → 0.33  | 186 → 174     | 15/24 → 15/25 |
+      | 2 ms, ≤ 1.5 Mbps / ≥ 2% / 60 fps | same parity as before (lost, freeze equal)          |
+      | 20 ms, 30 fps / 60 fps        | 18.1 / 17.9 unchanged | ≈  | 167→153 / 196→189 | same     |
+      | 80 ms, 4 Mbps, 2% random      | 11.7 → 27.8 | 4.78 → 0.07  | 3424 → 18     | 80/137 → 54/55 |
+      | 80 ms, 4 Mbps, 2% bursts of 3 | 13.6 → 29.6 | 11.8 → 5.9   | 7585 → 3934   | 130/170 → 87/136 (lost 0 → 1.3) |
+      | 80 ms, 600 kbps, 1% random    | 49.4 → 49.5 | 0.03 → 0.14  | 68 → 129      | 54/58 → 54/58 |
+      | 80 ms, 2 Mbps, 0.5% random    | 18.0 → 18.1 | 0.06 → 0.11  | 41 → 89       | 54/55 → 54/57 |
+      Costs: on a few-Mbps LAN a lossy P frame waits for its resend (+6 ms p95, freeze +12 ms/min
+      at 1%); at 80 ms the extra parity comes out of the video budget (budget / (1 + FEC)); the
+      last two rows are slightly worse at equal P-frame parity (keyframes get ×3 parity there).
+      srtt includes queueing (a bufferbloated LAN gets FEC back). Not done (from the idea):
+      Gilbert burst fit and excluding congestion drops (no burst signal at the sender), early
+      Recover in parallel with the NACK (≤ ~5 unrepairable frames/min in the sim, and a recovery
+      frame predicting from a frame older than ones since decoded relies on the decoder's DPB).
+      `test_call` under load average 20–40: `congestionControlStaysOutOfTheWayOnLan` fails on
+      main and branch alike; `videoNackRecoversLoss` (FEC off, so not this policy) p95 and
+      `congestionControlAdaptsToBottleneck` timeouts intermittent on the branch; all passed in
+      a quieter run. Not validated on a real link yet.
     - WebRTC A/B (`tools/webrtc_ab/`: Chrome loopback page — two RTCPeerConnections, host UDP,
       stock settings — sending a 1920x1080 canvas redrawn at 60 fps that flashes like
       `--video-source flash`, switch times on CLOCK_MONOTONIC via a local server, so

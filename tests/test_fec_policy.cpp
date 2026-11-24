@@ -38,20 +38,11 @@ struct SimResult {
 };
 
 // FEC parity share for one frame.
-using RateFn = std::function<double(double loss, int64_t srttUs, int64_t frameUs, bool key, bool recovery)>;
+using RateFn = std::function<double(const FecPolicyInput&)>;
 
-double legacyRate(double loss, int64_t, int64_t, bool key, bool) { return autoFecRate(loss, key); }
+double legacyRate(const FecPolicyInput& in) { return autoFecRate(in.loss, in.keyframe); }
 
-double policyRate(double loss, int64_t srtt, int64_t frameUs, bool key, bool recovery)
-{
-    FecPolicyInput in;
-    in.loss = loss;
-    in.srttUs = srtt;
-    in.frameUs = frameUs;
-    in.keyframe = key;
-    in.recovery = recovery;
-    return fecPolicyRate(in);
-}
+double policyRate(const FecPolicyInput& in) { return fecPolicyRate(in); }
 
 // Gilbert two-state loss: the bad state loses everything.
 struct Gilbert {
@@ -143,7 +134,14 @@ SimResult simulate(const SimParams& sp, const RateFn& rate)
         Payload frame(size, uint8_t(nextId));
         PacketizeOptions opt;
         opt.refBack = refBack;
-        opt.fecRate = rate(sp.loss, sp.rttUs, frameUs, key, recovery);
+        FecPolicyInput in;
+        in.loss = sp.loss;
+        in.srttUs = sp.rttUs;
+        in.frameUs = frameUs;
+        in.packetUs = int64_t(double(maxPayload) * 8e6 / linkBps);
+        in.keyframe = key;
+        in.recovery = recovery;
+        opt.fecRate = rate(in);
         const uint32_t id = nextId++;
         captureOf[id] = now;
         Sent& s = history[id];
@@ -310,9 +308,10 @@ QString line(const char* name, const SimParams& sp, const Summary& s)
 
 } // namespace
 
-FecPolicyInput input(double loss, int64_t srttUs, int fps, bool key = false, bool recovery = false)
+FecPolicyInput input(double loss, int64_t srttUs, int fps, bool key = false, bool recovery = false, int64_t packetUs = 0)
 {
     FecPolicyInput in;
+    in.packetUs = packetUs;
     in.loss = loss;
     in.srttUs = srttUs;
     in.frameUs = 1'000'000 / fps;
@@ -329,18 +328,25 @@ private slots:
         // Clean path: never FEC.
         QCOMPARE(fecPolicyRate(input(0.0, 80'000, 30)), 0.0);
         QCOMPARE(fecPolicyRate(input(0.001, 2'000, 30, true)), 0.0);
-        // LAN (repair within a frame interval): P frames NACK only; keyframes
-        // and recovery frames keep the loss rate.
+        // LAN (repair within half a frame interval): P frames NACK only;
+        // keyframes and recovery frames keep the loss rate.
         QCOMPARE(fecPolicyRate(input(0.01, 2'000, 30)), 0.0);
-        QCOMPARE(fecPolicyRate(input(0.01, 2'000, 60)), 0.0);
+        QCOMPARE(fecPolicyRate(input(0.01, 2'000, 30, false, false, 1'900)), 0.0); // 2 Mbps, 6 Mbps link
         QCOMPARE(fecPolicyRate(input(0.01, 2'000, 30, true)), autoFecRate(0.01, true));
         QCOMPARE(fecPolicyRate(input(0.01, 2'000, 30, false, true)), autoFecRate(0.01, true));
-        // ... unless the loss is heavy enough to take the resends too.
+        // ... not at low rates, where noticing the hole takes 3 fragment gaps
+        // (600 kbps on a 1.8 Mbps link: 6.2 ms per packet -> ~32 ms repair) ...
+        QCOMPARE(fecPolicyRate(input(0.01, 2'000, 30, false, false, 6'200)), autoFecRate(0.01, false));
+        // ... nor at 60 fps (9 ms repair > 8.3 ms) ...
+        QCOMPARE(fecPolicyRate(input(0.01, 2'000, 60)), autoFecRate(0.01, false));
+        // ... nor once the loss takes the resends too.
+        QCOMPARE(fecPolicyRate(input(0.015, 2'000, 30)), 0.0);
+        QCOMPARE(fecPolicyRate(input(0.02, 2'000, 30)), autoFecRate(0.02, false));
         QCOMPARE(fecPolicyRate(input(0.15, 2'000, 30)), autoFecRate(0.15, false));
-        // 10 ms at 60 fps: 19 ms repair > 16.7 ms frame -> FEC (x1.14).
+        // 10 ms at 60 fps: 21 ms repair > 16.7 ms frame -> FEC (x1.26).
         QVERIFY(fecPolicyRate(input(0.01, 10'000, 60)) > autoFecRate(0.01, false));
-        // About a frame interval: the old rate.
-        QCOMPARE(fecPolicyRate(input(0.02, 20'000, 30)), autoFecRate(0.02, false) * 34000.0 / 33333.0);
+        // 20 ms at 30 fps: 36 ms repair, about a frame interval -> x1.08.
+        QCOMPARE(fecPolicyRate(input(0.02, 20'000, 30)), autoFecRate(0.02, false) * 36000.0 / 33333.0);
         // Long RTT: scaled with the repair time in frames, at most x3 and 50%.
         QCOMPARE(fecPolicyRate(input(0.01, 80'000, 30)), 3 * autoFecRate(0.01, false));
         QCOMPARE(fecPolicyRate(input(0.1, 200'000, 30)), 0.5);
@@ -368,6 +374,56 @@ private slots:
         QVERIFY(now.late <= old.late + 0.001);
         QVERIFY(now.lost <= old.lost);
         QVERIFY(now.p99 < 1000.0 / sp.fps); // a repair still lands before the next frame
+        // The cost: a lossy P frame waits for its resend (~+6 ms p95). Few
+        // of those read as a stall (gap > 1.5 frame intervals).
+        QVERIFY(now.freeze <= old.freeze + 30);
+    }
+
+    // Where NACK alone can't keep up on LAN the policy must keep the old
+    // FEC: low rates (3 fragment gaps before a hole is noticed), 60 fps,
+    // heavier or bursty loss.
+    void monteCarloLanKeepsFecWhereNackIsSlow()
+    {
+        struct Case {
+            int kbps;
+            double loss, burst;
+            int fps;
+        };
+        for (const Case c : {Case{600, 0.01, 1, 30}, Case{600, 0.02, 1, 30}, Case{1500, 0.02, 1, 30},
+                             Case{2000, 0.02, 3, 30}, Case{2000, 0.05, 3, 30}, Case{2000, 0.08, 1, 30},
+                             Case{4000, 0.01, 1, 60}}) {
+            SimParams sp;
+            sp.rttUs = 2'000;
+            sp.kbps = c.kbps;
+            sp.loss = c.loss;
+            sp.burst = c.burst;
+            sp.fps = c.fps;
+            sp.seconds = 30;
+            const Summary old = runSeeds(sp, legacyRate, 3), now = runSeeds(sp, policyRate, 3);
+            qInfo().noquote() << line("legacy", sp, old) << c.fps << "fps";
+            qInfo().noquote() << line("policy", sp, now) << c.fps << "fps";
+            QVERIFY(now.overhead > old.overhead - 0.01);
+            QVERIFY(now.lost <= old.lost * 1.15 + 0.5);
+            QVERIFY(now.freeze <= old.freeze * 1.15 + 20);
+        }
+    }
+
+    // 20 ms RTT at 60 fps: the repair is two frame intervals, so the rate
+    // doubles; it must not cost latency.
+    void monteCarlo60FpsMidRtt()
+    {
+        SimParams sp;
+        sp.rttUs = 20'000;
+        sp.fps = 60;
+        sp.kbps = 4000;
+        sp.loss = 0.01;
+        sp.seconds = 30;
+        const Summary old = runSeeds(sp, legacyRate, 3), now = runSeeds(sp, policyRate, 3);
+        qInfo().noquote() << line("legacy60", sp, old);
+        qInfo().noquote() << line("policy60", sp, now);
+        QVERIFY(now.late <= old.late + 0.001);
+        QVERIFY(now.freeze <= old.freeze * 1.15 + 20);
+        QVERIFY(now.overhead < old.overhead + 0.1);
     }
 
     // 80 ms RTT, 2% random loss: every frame left to NACK stalls ~1.2 RTT;
@@ -388,13 +444,13 @@ private slots:
         QVERIFY(now.overhead < 0.35);
     }
 
-    // P2P_FEC_SWEEP=1: the full grid, both policies (a few minutes).
+    // P2P_FEC_SWEEP=1: the full grid, both policies (~30 min).
     void sweep()
     {
         if (qEnvironmentVariableIsEmpty("P2P_FEC_SWEEP")) QSKIP("set P2P_FEC_SWEEP=1 for the full table");
         for (int64_t rtt : {2'000, 20'000, 80'000})
-            for (int kbps : {2000, 4000})
-                for (double loss : {0.005, 0.01, 0.02})
+            for (int kbps : {600, 2000, 4000})
+                for (double loss : {0.005, 0.01, 0.02, 0.05, 0.08})
                     for (double burst : {1.0, 3.0}) {
                         SimParams sp;
                         sp.rttUs = rtt;
@@ -404,7 +460,7 @@ private slots:
                         qInfo().noquote() << line("legacy", sp, runSeeds(sp, legacyRate, 5));
                         qInfo().noquote() << line("policy", sp, runSeeds(sp, policyRate, 5));
                     }
-        for (int64_t rtt : {2'000, 10'000}) {
+        for (int64_t rtt : {2'000, 10'000, 20'000, 80'000}) {
             SimParams sp;
             sp.rttUs = rtt;
             sp.fps = 60;
