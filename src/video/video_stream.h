@@ -127,6 +127,8 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<double> share_{1.0};
     int ladderSrcW_ = 0, ladderSrcH_ = 0;
+    bool ladderText_ = false; // the ladder (and encoder) were built for text-mode screen share at ladderFps_
+    int ladderFps_ = 0;
     std::unique_ptr<VideoEncoder> encoder_;
     bool encoderFailed_ = false;
     int encW_ = 0, encH_ = 0, encKbps_ = 0; // what the open encoder makes

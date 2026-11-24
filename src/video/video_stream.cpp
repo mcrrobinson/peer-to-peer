@@ -291,19 +291,22 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     const int64_t now = nowUs();
     lossEstimate_ = transport_.ccStats().lossRate;
 
-    // (Re)build the ladder for this source size: first frame, or a shared
-    // window / screen that changed size.
-    if (!ladder_ || f->width != ladderSrcW_ || f->height != ladderSrcH_) {
-        // Text-mode screen share keeps resolution and gives up frame rate:
-        // size the rungs as if for ~10 fps.
-        const bool text = cfg_.source == VideoStreamConfig::Source::Screen &&
-                          cfg_.screen.mode == ScreenConfig::Mode::Text;
+    // (Re)build the ladder for this source size and mode: first frame, a
+    // shared window / screen that changed size, or a screen share restarted
+    // in the other mode at the same size (else motion would keep the text
+    // ladder and an encoder opened for the text frame rate).
+    // Text-mode screen share keeps resolution and gives up frame rate:
+    // size the rungs as if for ~10 fps.
+    const bool text = cfg_.source == VideoStreamConfig::Source::Screen && cfg_.screen.mode == ScreenConfig::Mode::Text;
+    if (!ladder_ || f->width != ladderSrcW_ || f->height != ladderSrcH_ || text != ladderText_ || fps != ladderFps_) {
         auto rungs = cc ? buildLadder(cfg_.bitrateKbps, cfg_.minBitrateKbps, f->width, f->height, text ? 10 : fps)
                         : std::vector<Rung>{{cfg_.bitrateKbps, f->width, f->height}};
         ladder_ = std::make_unique<RungSelector>(std::move(rungs));
         encoder_.reset();
         ladderSrcW_ = f->width;
         ladderSrcH_ = f->height;
+        ladderText_ = text;
+        ladderFps_ = fps;
         std::lock_guard l(statsMutex_);
         st_.rungCount = int(ladder_->ladder().size());
         if (source_) st_.source = source_->description();
