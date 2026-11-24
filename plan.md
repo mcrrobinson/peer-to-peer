@@ -403,6 +403,33 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
             certificate keeps them (README). Not done: `macdeployqt` (the bundle uses Homebrew's Qt
             in place — fine on this machine, not distributable), hardened runtime / notarisation
             (needs a Developer ID), local-network prompt with discovery on (untested).
+      - [x] 6 Recovery after quiet stretches (2026-11-24). Probe (M3, 60 fps): VT keeps only the
+            newest *unacknowledged* LTR — LTRs at 0 and 241, loss after 239, refresh from 0 at
+            245…280 → keyframe every time (refresh at 240, before 241 is marked, works). So any
+            loss that swallows VT's next LTR mark cost an IDR, whatever `refBack` said. Fix: the
+            receiver sends `Ack{newest decoded}` (feedback kind 4, ≤ every 100 ms, only while
+            synced, stopped by a decode error until a keyframe); the VT encoder passes newly
+            acknowledged LTR tokens with the next frame (no refresh). VT then keeps the acked LTR
+            and marks a new one after each ack (bytes +0.1–0.3%, PSNR same, acking every 1–30
+            frames); our LTR list (16) always keeps the newest acked one. Refreshes can now
+            reach past 255 frames (long outage), so `refBack` is u16 (header 27 → 28 bytes; it
+            saturated at 255 and could then point into an earlier gap: a far refresh was
+            refused, or accepted when its real reference was never decoded) and the assembler's
+            released history is a 1024-slot ring (O(1) lookup). Decode error → Recover: dropped.
+            FFmpeg's VT hwaccel restarts its session on bad data (-12909, "reconfig"), the
+            refresh after it fails and stays broken until an IDR; the software decoder doesn't
+            even report the error. Decode errors still PLI. Tests: `test_vt_encoder
+            recoversAcrossNewLtrs` (60 fps, losses 235 frames after each refresh, 20/20/20/320
+            frames): keyframes after the first 4 → 0, 4/4 LTR refreshes, max refBack 324, all
+            970 frames bit-identical to a full decode; `test_video_packetizer`
+            `resumesFromRecoveryFrameFarBack` (refresh 301 back: refused → resumes) and
+            `refusesFarRecoveryFromLostFrame` (saturated ref falsely accepted → refused).
+            In-process calls (30 fps, 1% loss in bursts of 8, no NACK/FEC, 10 s, 5 runs each):
+            no recovery-driven keyframes either way, recoveries 1–5 both (losses too frequent
+            for VT's 4 s cadence to matter); the gain is in quiet calls. Suites 10/11 pass;
+            test_call failed 2–3 cases per run under load 13–25 (latency p95, LAN nacks,
+            screen-share pattern reset), the same cases fail on main in the same sitting and
+            with Acks switched off, so load, not this change.
 
 Also outstanding: active A/V sync (latencies are reported only); the AV1 software encoder bug below.
 

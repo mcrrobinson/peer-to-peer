@@ -18,10 +18,13 @@ namespace p2p::video {
 // out with VPS/SPS/PPS on keyframes.
 //
 // References: VideoToolbox picks its own long-term reference (LTR) frames
-// (about every 2 s, more often around losses; refresh frames are LTRs too).
-// After a loss the next frame is an LTR refresh -- a P frame from an LTR
-// the receiver decoded, all of which are acknowledged (recoverFrom) --
-// otherwise a keyframe. Measured on an M3: decodes bit-identical to a full
+// (~every 241 frames when quiet, more often around losses; refresh frames
+// are LTRs too) and keeps only the newest unacknowledged one, so LTRs the
+// receiver decoded are acknowledged as it reports them (acknowledge); it
+// then marks a new LTR after each acknowledgement and keeps the
+// acknowledged one. After a loss the next frame is an LTR refresh -- a P
+// frame from an LTR the receiver decoded, all of which are acknowledged
+// (recoverFrom) -- otherwise a keyframe. Measured on an M3: decodes bit-identical to a full
 // decode, ~1.15-1.3x an ordinary frame.
 //
 // Low-latency rate control drops whole frames when content won't fit the
@@ -57,6 +60,10 @@ public:
     // then counts back to the newest of them). False if there is none since
     // the last keyframe (send a keyframe).
     bool recoverFrom(uint32_t goodId);
+    // The receiver has decoded every frame up to |decodedId| since it last
+    // resynchronised: its LTRs up to there are acknowledged with the next
+    // frame, so VideoToolbox keeps them for a later refresh.
+    void acknowledge(uint32_t decodedId);
     // New target from the next frame on, without a keyframe (the output
     // follows within about a second).
     void setBitrateKbps(int kbps);

@@ -20,6 +20,7 @@ namespace p2p::video {
 namespace {
 constexpr int64_t kPliIntervalUs = 100'000;
 constexpr int kMaxRecoverTries = 3; // then a keyframe
+constexpr int64_t kAckIntervalUs = 100'000;
 constexpr size_t kLatencyWindow = 240;
 constexpr int64_t kPathLossIntervalUs = 200'000;
 constexpr int64_t kHistoryUs = 1'000'000;
@@ -113,6 +114,9 @@ void VideoSendStream::onFeedback(const uint8_t* d, size_t n)
         ++st_.recoverReceived;
         return;
     }
+    case VideoFeedback::Ack:
+        if (n >= 5) ackedId_ = int64_t(getU32(d + 1));
+        return;
     case VideoFeedback::Nack: {
         uint64_t items = 0, sent = 0, missed = 0;
         {
@@ -364,6 +368,7 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     // back as a request (the receiver's grace + half a round trip).
     const int64_t rtt = std::max<int64_t>(transport_.ccStats().srttUs, 0);
     encoder_->setAnchorInterval(std::clamp(int((rtt * 11 / 2 + 30'000) * fps / 2'000'000), 2, fps));
+    if (const int64_t acked = ackedId_.exchange(-1); acked >= 0) encoder_->acknowledge(uint32_t(acked));
     const int64_t recoverId = recoverFrom_.exchange(-1);
     bool recovering = false;
     if (recoverId >= 0 && !key) {
@@ -391,7 +396,7 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
         opt.extraFlags = sendingPattern_ ? FragmentHeader::kTestPattern : 0;
         opt.width = uint16_t(rung.width);
         opt.height = uint16_t(rung.height);
-        opt.refBack = uint8_t(std::clamp(encoder_->refBack(), 0, 255));
+        opt.refBack = uint16_t(std::clamp(encoder_->refBack(), 0, 0xffff));
         switch (cfg_.fec) {
         case VideoStreamConfig::Fec::Off: break;
         case VideoStreamConfig::Fec::Auto:
@@ -652,6 +657,13 @@ void VideoReceiveStream::decodeLoop()
         if (needKey && firstFragmentUs_ != 0 && (synced || nowUs() - firstFragmentUs_ >= grace))
             requestRecovery(nowUs(), lastGood, rtt);
         if (!needKey) recoverTries_ = 0;
+        if (!needKey && ackable_ && lastDecoded_ && lastDecoded_ != lastAcked_ && nowUs() - lastAckUs_ >= kAckIntervalUs) {
+            lastAckUs_ = nowUs();
+            lastAcked_ = lastDecoded_;
+            uint8_t msg[5] = {uint8_t(VideoFeedback::Ack)};
+            putU32(msg + 1, *lastDecoded_);
+            transport_.send(net::wire::kFeedback, streamId_, msg, sizeof(msg));
+        }
 
         for (auto& f : frames) {
             const int64_t t0 = nowUs();
@@ -663,10 +675,16 @@ void VideoReceiveStream::decodeLoop()
                     std::lock_guard sl(statsMutex_);
                     ++st_.decodeErrors;
                 }
+                // Not a Recover: FFmpeg's VideoToolbox hwaccel starts a new
+                // decoder session after bad data, so the frames an LTR
+                // refresh would predict from are gone (measured, plan.md).
                 requestKeyframe(t1);
+                ackable_ = false;
                 continue;
             }
             if (!out) continue;
+            if (f.keyframe) ackable_ = true;
+            if (ackable_) lastDecoded_ = f.id;
             out->id = f.id;
             const int64_t offset = clockOffsetUs_.load();
             out->captureUs = f.captureUs - offset; // into our clock

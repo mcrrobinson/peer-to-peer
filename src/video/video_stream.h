@@ -52,7 +52,11 @@ struct VideoStreamConfig {
 // congestion feedback.)
 // Recover: u32 id of the last frame the receiver decoded; it lost what came
 // after. The sender answers with a frame predicting from it (or a keyframe).
-enum class VideoFeedback : uint8_t { PictureLoss = 1, Nack = 2, Recover = 3 };
+// Ack: u32 id of the newest frame decoded; every frame since the receiver
+// last resynchronised decoded too (about every 100 ms). VideoToolbox keeps
+// an acknowledged LTR for a later Recover; an unacknowledged one is gone
+// once it marks the next.
+enum class VideoFeedback : uint8_t { PictureLoss = 1, Nack = 2, Recover = 3, Ack = 4 };
 
 // FEC parity share for the sender's loss estimate: off when the path is
 // clean, otherwise enough to cover roughly twice the loss rate; keyframes
@@ -141,6 +145,7 @@ private:
     WindowFecEncoder windowFec_;
     std::atomic<bool> forceKeyframe_{true};
     std::atomic<int64_t> recoverFrom_{-1}; // frame id from a Recover request, -1 = none
+    std::atomic<int64_t> ackedId_{-1};     // frame id from an Ack, -1 = none
     std::atomic<int64_t> skipQueueUs_{50'000}; // pacer backlog above which new frames are skipped
     bool sendingPattern_ = false;
     std::atomic<double> lossEstimate_{0.0};
@@ -221,6 +226,11 @@ private:
     std::atomic<int64_t> rttUs_{1000};
     int64_t lastPliUs_ = 0;
     int recoverTries_ = 0; // requests for the current loss
+    // Newest frame decoded since the last keyframe and no decode error
+    // since (what an Ack may report), and the last one acknowledged.
+    bool ackable_ = false;
+    std::optional<uint32_t> lastDecoded_, lastAcked_;
+    int64_t lastAckUs_ = 0;
     int64_t firstFragmentUs_ = 0; // decode thread's first sight of the stream
     uint32_t lastPattern_ = 0;
     bool havePattern_ = false;

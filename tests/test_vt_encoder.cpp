@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
+#include <optional>
 
 using namespace p2p::video;
 
@@ -40,12 +42,12 @@ void pattern(VideoFrame& f, int n)
     for (int k = 0; k < w * h / 200; ++k) f.y()[(rnd() * 65536u + rnd()) % (size_t(w) * size_t(h))] ^= 0x20;
 }
 
-bool openNative(VideoEncoder& enc, int w, int h, int kbps, Colour colour = Colour::Bt709Limited)
+bool openNative(VideoEncoder& enc, int w, int h, int kbps, Colour colour = Colour::Bt709Limited, int fps = 30)
 {
     VideoEncoder::Config c;
     c.width = w;
     c.height = h;
-    c.fps = 30;
+    c.fps = fps;
     c.bitrateKbps = kbps;
     c.colour = colour;
     QString why;
@@ -340,6 +342,81 @@ private slots:
         }
         qInfo("%d recoveries, %d keyframes, %d frames compared", recoveries, keyframes, compared);
         QCOMPARE(keyframes, 1);
+    }
+
+    // 60 fps, quiet: VideoToolbox marks an LTR every ~241 frames and keeps
+    // only the newest unacknowledged one. Each loss here starts 235 frames
+    // after the previous refresh and lasts 20 frames (a 330 ms outage), so
+    // the next LTR is marked inside it, lost with it. Without Acks the
+    // refresh then has nothing to predict from: a keyframe each time (4 of
+    // 4 here before Acks). With the receiver acknowledging what it decoded
+    // (every 6 frames, 6 frames late: ~100 ms, RTT 100 ms) VideoToolbox
+    // keeps that LTR: no keyframe, also after a 320-frame outage (refBack
+    // > 255), and every frame after a refresh matches a decoder that saw
+    // everything.
+    void recoversAcrossNewLtrs()
+    {
+        VideoEncoder enc;
+        if (!openNative(enc, 320, 180, 500, Colour::Bt709Limited, 60)) QSKIP("no native VideoToolbox HEVC encoder");
+        VideoDecoder full, lossy;
+        QString why;
+        QVERIFY(full.init(p2p::media::Codec::HEVC, false, &why));
+        QVERIFY(lossy.init(p2p::media::Codec::HEVC, false, &why));
+        constexpr uint32_t kQuiet = 235, kAckEvery = 6, kAckLag = 6;
+        const std::vector<uint32_t> outages = {20, 20, 20, 320};
+        size_t next = 0;
+        uint32_t lossStart = kQuiet, lossEnd = kQuiet + outages[0];
+        std::optional<uint32_t> lastDecoded;
+        std::deque<std::pair<uint32_t, uint32_t>> inFlight; // ack: arrives at, id
+        int keyframes = 0, refreshes = 0, maxRefBack = 0, compared = 0;
+        const uint32_t frames = kQuiet * 4 + 20 * 3 + 320 + 30;
+        for (uint32_t id = 0; id < frames; ++id) {
+            while (!inFlight.empty() && inFlight.front().first <= id) {
+                enc.acknowledge(inFlight.front().second);
+                inFlight.pop_front();
+            }
+            bool key = id == 0;
+            const bool refresh = next < outages.size() && id == lossEnd;
+            if (refresh) key = !enc.recoverFrom(*lastDecoded);
+            VideoFrame f;
+            f.allocate(320, 180);
+            pattern(f, int(id));
+            std::vector<uint8_t> bits;
+            int refBack = -1;
+            QVERIFY(enc.encode(
+                f, key,
+                [&](const uint8_t* d, size_t n, bool k) {
+                    bits.insert(bits.end(), d, d + n);
+                    keyframes += k;
+                    refBack = enc.refBack();
+                },
+                id));
+            QVERIFY2(!bits.empty(), "frame dropped by the rate control");
+            if (refresh) {
+                refreshes += refBack > 0;
+                maxRefBack = std::max(maxRefBack, refBack);
+                if (++next < outages.size()) {
+                    lossStart = id + kQuiet;
+                    lossEnd = lossStart + outages[next];
+                }
+            }
+            bool err = false;
+            auto a = full.decode(bits.data(), bits.size(), &err);
+            QVERIFY(a && !err);
+            if (id >= lossStart && id < lossEnd) continue; // lost
+            auto b = lossy.decode(bits.data(), bits.size(), &err);
+            QVERIFY(b && !err);
+            QVERIFY(a->ensureCpu() && b->ensureCpu());
+            QVERIFY2(a->data == b->data, qPrintable(QStringLiteral("frame %1 differs").arg(id)));
+            ++compared;
+            lastDecoded = id;
+            if (id % kAckEvery == 0) inFlight.emplace_back(id + kAckLag, id);
+        }
+        qInfo("%d keyframes after the first, %d LTR refreshes, max refBack %d, %d frames compared", keyframes - 1,
+              refreshes, maxRefBack, compared);
+        QCOMPARE(keyframes, 1);
+        QCOMPARE(refreshes, int(outages.size()));
+        QVERIFY(maxRefBack > 255);
     }
 
     // VideoToolbox decode (FFmpeg hwaccel): frames stay on the GPU as

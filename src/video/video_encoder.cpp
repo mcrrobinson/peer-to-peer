@@ -125,6 +125,14 @@ bool VideoEncoder::recoverFrom(uint32_t goodFrameId)
     return false;
 }
 
+void VideoEncoder::acknowledge(uint32_t decodedFrameId)
+{
+#ifdef __APPLE__
+    if (d->vt) d->vt->acknowledge(decodedFrameId);
+#endif
+    (void)decodedFrameId;
+}
+
 void VideoEncoder::setAnchorInterval(int frames)
 {
 #ifndef __APPLE__

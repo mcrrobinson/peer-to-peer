@@ -7,6 +7,7 @@
 
 #include <QLoggingCategory>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -66,12 +67,20 @@ struct HevcVtEncoder::Impl {
     int refBack = 0;
     uint64_t drops = 0;
     // Recent LTRs the receiver may still have, oldest first: our frame id,
-    // VideoToolbox's token. Cleared on a keyframe (it empties the DPB).
+    // VideoToolbox's token, whether the receiver confirmed it. Cleared on a
+    // keyframe (it empties the DPB).
+    struct Ltr {
+        uint32_t id;
+        int64_t token;
+        bool acked;
+    };
     static constexpr size_t kMaxLtrs = 16;
-    std::deque<std::pair<uint32_t, int64_t>> ltrs;
+    std::deque<Ltr> ltrs;
     // Pending recovery: tokens to acknowledge and the newest of their frames.
     std::vector<int64_t> refreshTokens;
     std::optional<uint32_t> refreshBase;
+    // LTRs the receiver confirmed, to acknowledge with the next frame.
+    std::vector<int64_t> ackTokens;
 
     ~Impl()
     {
@@ -261,6 +270,7 @@ bool HevcVtEncoder::encode(const VideoFrame& f, uint32_t id, bool forceKeyframe,
         CFDictionarySetValue(opts, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
         d->refreshTokens.clear();
         d->refreshBase.reset();
+        d->ackTokens.clear();
     } else if (d->refreshBase) {
         // Every LTR the receiver decoded: VideoToolbox keeps several and
         // refreshes from one it still has (acknowledging only the newest
@@ -274,7 +284,20 @@ bool HevcVtEncoder::encode(const VideoFrame& f, uint32_t id, bool forceKeyframe,
         CFDictionarySetValue(opts, kVTEncodeFrameOptionKey_AcknowledgedLTRTokens, acked);
         CFDictionarySetValue(opts, kVTEncodeFrameOptionKey_ForceLTRRefresh, kCFBooleanTrue);
         refreshBase = d->refreshBase;
+    } else if (!d->ackTokens.empty()) {
+        // LTRs the receiver confirmed: VideoToolbox keeps an acknowledged
+        // LTR when it marks newer ones (an unacknowledged one goes as soon
+        // as the next is marked, ~241 frames at 60 fps when quiet), so a
+        // later loss can still refresh from it.
+        opts.ref = cfDict();
+        std::vector<CFNumberRef> nums;
+        for (int64_t t : d->ackTokens) nums.push_back(cfInt(t));
+        CfRef<CFArrayRef> acked(CFArrayCreate(nullptr, reinterpret_cast<const void**>(nums.data()), CFIndex(nums.size()),
+                                              &kCFTypeArrayCallBacks));
+        for (CFNumberRef n : nums) CFRelease(n);
+        CFDictionarySetValue(opts, kVTEncodeFrameOptionKey_AcknowledgedLTRTokens, acked);
     }
+    const bool sentAcks = !forceKeyframe && !d->refreshBase && !d->ackTokens.empty();
 
     const int64_t seq = d->seq++;
     {
@@ -309,14 +332,26 @@ bool HevcVtEncoder::encode(const VideoFrame& f, uint32_t id, bool forceKeyframe,
     }
     d->refreshTokens.clear();
     d->refreshBase.reset();
+    if (sentAcks || refreshBase) d->ackTokens.clear(); // a refresh acknowledges them too
     if (refreshBase || d->key || d->ltrToken)
         qCDebug(lcVt) << "frame" << id << (d->key ? "key" : "P") << "refresh from" << (refreshBase ? int(*refreshBase) : -1)
                       << "ltr token" << (d->ltrToken ? *d->ltrToken : -1) << "bytes" << d->annexB.size();
     d->refBack = d->key ? 0 : refreshBase ? int(id - *refreshBase) : 1;
-    if (d->key) d->ltrs.clear(); // a keyframe starts a new chain
+    if (d->key) { // a keyframe starts a new chain
+        d->ltrs.clear();
+        d->ackTokens.clear();
+    }
     if (d->ltrToken) {
-        d->ltrs.emplace_back(id, *d->ltrToken);
-        if (d->ltrs.size() > Impl::kMaxLtrs) d->ltrs.pop_front();
+        d->ltrs.push_back({id, *d->ltrToken, false});
+        if (d->ltrs.size() > Impl::kMaxLtrs) {
+            // Once acknowledgements flow VideoToolbox marks nearly every
+            // frame; keep the newest acknowledged LTR (what it refreshes
+            // from) and drop the oldest of the rest.
+            auto acked = std::find_if(d->ltrs.rbegin(), d->ltrs.rend(), [](const Impl::Ltr& l) { return l.acked; });
+            auto drop = d->ltrs.begin();
+            if (acked != d->ltrs.rend() && drop == std::prev(acked.base())) ++drop;
+            d->ltrs.erase(drop);
+        }
     }
     std::vector<uint8_t> au;
     au.swap(d->annexB);
@@ -333,15 +368,28 @@ bool HevcVtEncoder::recoverFrom(uint32_t goodId)
     // The receiver lost everything after |goodId|: an LTR after it is gone
     // for it, and VideoToolbox keeps no older one.
     // The receiver lost everything after |goodId|, LTRs included.
-    while (!d->ltrs.empty() && int32_t(d->ltrs.back().first - goodId) > 0) d->ltrs.pop_back();
+    while (!d->ltrs.empty() && int32_t(d->ltrs.back().id - goodId) > 0) d->ltrs.pop_back();
     qCDebug(lcVt) << "recoverFrom" << goodId << "LTRs" << d->ltrs.size() << "newest"
-                  << (d->ltrs.empty() ? -1 : int64_t(d->ltrs.back().first));
+                  << (d->ltrs.empty() ? -1 : int64_t(d->ltrs.back().id));
     d->refreshTokens.clear();
     d->refreshBase.reset();
+    d->ackTokens.clear();
     if (d->ltrs.empty()) return false;
-    for (const auto& l : d->ltrs) d->refreshTokens.push_back(l.second);
-    d->refreshBase = d->ltrs.back().first;
+    for (auto& l : d->ltrs) {
+        d->refreshTokens.push_back(l.token);
+        l.acked = true;
+    }
+    d->refreshBase = d->ltrs.back().id;
     return true;
+}
+
+void HevcVtEncoder::acknowledge(uint32_t decodedId)
+{
+    for (auto& l : d->ltrs) {
+        if (l.acked || int32_t(l.id - decodedId) > 0) continue;
+        l.acked = true;
+        d->ackTokens.push_back(l.token);
+    }
 }
 
 void HevcVtEncoder::setBitrateKbps(int kbps)

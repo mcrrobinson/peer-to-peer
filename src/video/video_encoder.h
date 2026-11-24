@@ -61,6 +61,10 @@ public:
     // predicts from |goodFrameId|, which the receiver decoded, or from an
     // earlier frame of its chain. False if not possible: send a keyframe.
     bool recoverFrom(uint32_t goodFrameId);
+    // The receiver decoded everything up to |decodedFrameId| since it last
+    // resynchronised (VideoToolbox: acknowledges its LTRs, so they stay
+    // usable for recoverFrom). No-op elsewhere.
+    void acknowledge(uint32_t decodedFrameId);
     // How far apart the frames kept for recovery are (native HEVC).
     void setAnchorInterval(int frames);
 
