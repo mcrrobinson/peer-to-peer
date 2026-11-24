@@ -26,6 +26,15 @@ namespace p2p::net::cc {
 //  * Increase: fast (+50%/s) away from the last congestion point, slower
 //    (+12%/s) within 15% of it; held while the queue is above half the target and
 //    while the sender isn't using what it has (app limited).
+//  * Start-up (Config::startupCut, off by default: in a real call the gain
+//    didn't survive the encoder / rung interaction, see plan.md 6(a)): the
+//    target starts at max (a LAN keeps full quality from the first frame). Until the first congestion signal, the arrival spacing of
+//    packets that queued at the bottleneck gives a capacity sample (frame
+//    bursts go out unpaced, so the bottleneck spreads them; the median per-
+//    packet rate, so a Wi-Fi stall in one gap doesn't count). Once it covers
+//    >= 50 ms of busy link time and is below half the target, the target
+//    drops straight to ~0.85x the sample: one cut ~1 RTT after the first
+//    burst, instead of several delay cuts spread over ~300 ms of overload.
 //
 // Pacing is requested only within 10 s of a congestion signal (the link is
 // the bottleneck); otherwise packets go out as bursts.
@@ -39,6 +48,7 @@ public:
         int64_t maxBps = 12'500'000;
         int64_t startBps = 0;               // 0 = maxBps (LAN: start high)
         int64_t queueDelayTargetUs = 10'000;
+        bool startupCut = false;            // start-up capacity cut (see above)
     };
     struct Stats {
         int64_t targetBps = 0, pacingBps = 0, deliveredBps = 0;
@@ -47,6 +57,8 @@ public:
         double ceAlpha = 0;
         uint64_t acked = 0, lost = 0, spuriousLost = 0, ceMarked = 0, reports = 0;
         uint64_t delayEvents = 0, lossEvents = 0, ceEvents = 0;
+        uint64_t startupCuts = 0;  // 0 or 1: the start-up capacity cut fired
+        int64_t startupSampleBps = 0;
     };
     static constexpr int kStreams = 4;
 
@@ -80,6 +92,8 @@ private:
     void updateBase(int64_t nowUs, int64_t owd);
     void control(int64_t nowUs, uint64_t newLost, uint64_t newCe);
     void congestion(int64_t nowUs, int64_t before);
+    void startupSample(const Sent& s, int64_t arrivalUs, int64_t owd);
+    bool startupCut(int64_t nowUs);
 
     Config cfg_;
     double target_ = 0;
@@ -105,6 +119,14 @@ private:
     int64_t lastUpdateUs_ = 0, lastReduceUs_ = 0, reduceHoldUs_ = 0;
     int64_t lastCongestionUs_ = 0;
     double lastCongestionBps_ = 0;
+
+    // Start-up capacity estimate (see the class comment).
+    bool startup_ = false;
+    int64_t startupBeginUs_ = 0, startupDrainUntilUs_ = 0;
+    uint64_t prevAckPn_ = 0;
+    int64_t prevAckArrival_ = 0;
+    int64_t busyUs_ = 0, lastQueueUs_ = 0;
+    std::vector<double> busyRates_; // per packet: bytes / arrival gap
 
     std::array<RateWindow, kStreams> streamRate_{};
     Stats st_;

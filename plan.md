@@ -131,6 +131,31 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       Verified with real netem `bottleneck` + GUI (camera 1080p60 one way, pattern back):
       `--cc off` → 87–90% loss, video ~1 frame / 30 s, 0.4–1 s latency, ~40% audio concealed;
       `--cc on` → 59 fps both ways, p95 40–75 ms, audio <1% concealed, ~58 ms.
+      (h) Priority pacer: NACK resends (`sendPaced(..., priority=true)`) go ahead of everything
+      queued instead of behind the next frame's burst; 200 ms age drop and rate unchanged. Test
+      `test_transport pacerSendsPriorityFirst`: resend queued behind 30 × 1200 B at 2 Mbps
+      arrives 31st of 31 (FIFO) → 1st; `pacerDropsStalePackets` covers the age drop.
+      (i) Start-up capacity cut for (a), **built but off** (`Config::startupCut`): until the
+      first congestion signal, packets that queued ≥ 1 ms and ≥ their arrival gap give a
+      per-packet capacity sample (bytes / gap, 64 µs arrivals); once ≥ 50 ms of busy time from
+      ≥ 4 packets, the upper median, if < ½ target, sets target = sample × min(0.85, 1 − q/400 ms),
+      holds delay cuts and paces at 1.0× target until that queue drains. Start stays at max (LAN
+      unchanged). LinkSim, start at 27.6 Mbps (`startsAtMaxIntoBottleneck`, first 2 s):
+      600 kbps/10 ms loss 80 → 47%, settled (≤ 1.15× capacity) 300 → 100 ms, 101 → 0 packets
+      lost after 0.5 s; 600k/40 ms 78 → 60%; 3 M/10 ms 48 → 25%; 3 M/40 ms 58 → 37%;
+      10 M/5 ms 20 → 6%; 2 M (max 5.15) 11 → 4%; no downward overshoot; 50 M / 100 M / 1 G never
+      cut; mid-burst Wi-Fi stalls up to 40 ms / 100 ms never cut (median ignores them; the
+      plain byte-sum sample read 1.8 Mbps on a 100 Mbps link with a 60 ms stall). But in the
+      real loopback call (`test_call congestionControlAdaptsToBottleneck`, 4 Mbps into 2 Mbps,
+      machine load ~20) the gain didn't carry over: start-up packets lost 277–458 → ~216, but
+      PLIs 2–5 → 4–7, rung switches avg 4.3 → 5.6, and 5 of 22 runs failed (rung collapse to
+      329 kbps or < 16 fps for 15 s) vs 0 of 11 with it off. Cause: the pacer still holds
+      100–230 ms of max-rate frames the controller can't see, so the link queue outlives the
+      hold and ordinary delay cuts follow; each lands on a smaller rung (resolution change =
+      IDR). Left off by the ground rule; would need the pacer backlog flushed or counted at the
+      cut. Not done from the spec: start at 2 Mbps (costs LAN start quality), always-on pacing
+      (adds keyframe serialisation on LAN and destroys the burst dispersion the sample needs),
+      2.5× keyframe pacing, FEC-parity / keyframe classes.
 - [x] **7 Screen share** — xdg-desktop-portal ScreenCast over QtDBus (monitor or window, embedded
       cursor, restore token per instance so later shares skip the picker) → PipeWire stream
       (BGRx/RGBx SHM) → swscale to NV12 BT.709 (`screen_capture_pipewire.cpp`). Second send/recv

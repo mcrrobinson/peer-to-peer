@@ -28,6 +28,7 @@ struct LinkSim {
         int64_t queueUs = 100'000;     // drop-tail buffer, in drain time
         int64_t ceThresholdUs = 0;     // L4S step marking (0 = no ECN marks)
         double randomLoss = 0.0;
+        int64_t stallEveryUs = 0, stallUs = 0, stallPhaseUs = 0; // Wi-Fi-like: the link stops for |stallUs|
         int fps = 60;
         CongestionController::Config cc;
     };
@@ -83,6 +84,12 @@ struct LinkSim {
 
     void step()
     {
+        if (cfg.stallEveryUs > 0 && (now - cfg.stallPhaseUs) % cfg.stallEveryUs == 0) {
+            // Everything still queued at the bottleneck waits out the stall.
+            for (auto& f : inFlight)
+                if (f.at - cfg.delayUs > now) f.at += cfg.stallUs;
+            linkFreeUs = std::max(linkFreeUs, now) + cfg.stallUs;
+        }
         if (now >= nextAudioUs) {
             send(120, 0);
             nextAudioUs = now + 10'000;
@@ -303,6 +310,150 @@ private slots:
         s.run(10'000'000);
         report("ramp from 0.5M", s, s.run(1'000'000));
         QVERIFY2(s.cc.targetBps() >= 11'000'000, qPrintable(QString::number(s.cc.targetBps())));
+    }
+
+    // Call start: the controller starts at max (27.6 Mbps, the camera + screen
+    // maximum) and the path may be far slower. Loss over the first 2 s and how
+    // long the target stays above 1.15x capacity, without and with the
+    // start-up capacity cut (Config::startupCut).
+    void startsAtMaxIntoBottleneck_data()
+    {
+        QTest::addColumn<int64_t>("rateBps");
+        QTest::addColumn<int64_t>("delayUs");
+        QTest::addColumn<int64_t>("maxBps");
+        QTest::addColumn<double>("maxLoss");
+        QTest::addColumn<int64_t>("maxSettleUs");
+        // Before the start-up capacity cut: loss 80 / 78 / 48 / 58 / 20%, settled after 300-400 ms.
+        QTest::newRow("600k/10ms") << int64_t(600'000) << int64_t(10'000) << int64_t(27'600'000) << 0.55 << int64_t(200'000);
+        QTest::newRow("600k/40ms") << int64_t(600'000) << int64_t(40'000) << int64_t(27'600'000) << 0.65 << int64_t(300'000);
+        QTest::newRow("3M/10ms") << int64_t(3'000'000) << int64_t(10'000) << int64_t(27'600'000) << 0.32 << int64_t(200'000);
+        QTest::newRow("3M/40ms") << int64_t(3'000'000) << int64_t(40'000) << int64_t(27'600'000) << 0.45 << int64_t(300'000);
+        // test_call's bottleneck case: 4 Mbps video (+ FEC headroom, audio) into 2 Mbps.
+        QTest::newRow("2M/5ms max 5.15M") << int64_t(2'000'000) << int64_t(5'000) << int64_t(5'150'000) << 0.30
+                                          << int64_t(200'000);
+        QTest::newRow("10M/5ms") << int64_t(10'000'000) << int64_t(5'000) << int64_t(27'600'000) << 0.10 << int64_t(200'000);
+    }
+    void startsAtMaxIntoBottleneck()
+    {
+        QFETCH(int64_t, rateBps);
+        QFETCH(int64_t, delayUs);
+        QFETCH(int64_t, maxBps);
+        QFETCH(double, maxLoss);
+        QFETCH(int64_t, maxSettleUs);
+        struct Result {
+            double loss = 0, minTarget = 1e18;
+            uint64_t lostLate = 0, startupCuts = 0;
+            int64_t settleUs = -1, targetBps = 0;
+        };
+        auto runOnce = [&](bool startupCut) {
+            LinkSim::Config c;
+            c.rateBps = rateBps;
+            c.delayUs = delayUs;
+            c.fps = 30;
+            c.cc.maxBps = maxBps;
+            c.cc.minBps = 380'000;
+            c.cc.startupCut = startupCut;
+            LinkSim s(c);
+            Result r;
+            uint64_t sent = 0, lost = 0;
+            double maxQueue = 0;
+            for (int i = 0; i < 20; ++i) {
+                const auto w = s.run(100'000);
+                sent += w.sent;
+                const auto l = uint64_t(w.lossRate * double(w.sent) + 0.5);
+                lost += l;
+                if (i >= 5) r.lostLate += l;
+                if (i >= 10) maxQueue = std::max(maxQueue, w.maxQueueUs);
+                r.minTarget = std::min(r.minTarget, double(s.cc.targetBps()));
+                if (s.cc.targetBps() > 1.15 * double(rateBps)) r.settleUs = -1;
+                else if (r.settleUs < 0) r.settleUs = (i + 1) * 100'000;
+            }
+            r.loss = sent ? double(lost) / double(sent) : 0;
+            r.targetBps = s.cc.targetBps();
+            r.startupCuts = s.cc.stats(s.now).startupCuts;
+            qInfo("%s: start at %.1fM into %.1f Mbps / %lld ms: first 2 s loss %.1f%% (%llu/%llu, %llu after 0.5 s), "
+                  "target <= 1.15x capacity after %lld ms, max queue in 2nd second %.1f ms, target min %.2f now "
+                  "%.2f Mbps, events delay %llu",
+                  startupCut ? "startup cut" : "     before", double(maxBps) / 1e6, double(rateBps) / 1e6,
+                  (long long)delayUs / 1000, r.loss * 100, (unsigned long long)lost, (unsigned long long)sent,
+                  (unsigned long long)r.lostLate, (long long)r.settleUs / 1000, maxQueue / 1000, r.minTarget / 1e6,
+                  double(r.targetBps) / 1e6, (unsigned long long)s.cc.stats(s.now).delayEvents);
+            return r;
+        };
+        const Result before = runOnce(false);
+        const Result r = runOnce(true);
+        QVERIFY(r.loss < before.loss);
+        QCOMPARE(r.startupCuts, 1u);
+        QVERIFY2(r.loss <= maxLoss, qPrintable(QString::number(r.loss)));
+        QVERIFY2(r.settleUs > 0 && r.settleUs <= maxSettleUs, qPrintable(QString::number(r.settleUs)));
+        QCOMPARE(r.lostLate, 0u);
+        QVERIFY2(r.minTarget >= 0.55 * double(rateBps), qPrintable(QString::number(r.minTarget))); // no overshoot down
+        QVERIFY(r.targetBps > 0.6 * double(rateBps) && r.targetBps < 1.05 * double(rateBps));
+    }
+
+    // A LAN: the path is faster than the maximum, so the target stays there.
+    void startOnFastPathStaysAtMax_data()
+    {
+        QTest::addColumn<int64_t>("rateBps");
+        QTest::newRow("50M") << int64_t(50'000'000);
+        QTest::newRow("100M") << int64_t(100'000'000);
+        QTest::newRow("1G") << int64_t(1'000'000'000);
+    }
+    void startOnFastPathStaysAtMax()
+    {
+        QFETCH(int64_t, rateBps);
+        LinkSim::Config c;
+        c.rateBps = rateBps;
+        c.delayUs = 1'000;
+        c.fps = 30;
+        c.cc.maxBps = 27'600'000;
+        c.cc.startupCut = true;
+        LinkSim s(c);
+        double minTarget = 1e18;
+        for (int i = 0; i < 30; ++i) {
+            s.run(100'000);
+            minTarget = std::min(minTarget, double(s.cc.targetBps()));
+        }
+        qInfo("start at 27.6M on %.0f Mbps: min target %.2f Mbps, now %.2f", double(rateBps) / 1e6, minTarget / 1e6,
+              double(s.cc.targetBps()) / 1e6);
+        QVERIFY2(s.cc.targetBps() >= 27'000'000, qPrintable(QString::number(s.cc.targetBps())));
+        QCOMPARE(s.cc.stats(s.now).startupCuts, 0u);
+    }
+
+    // Wi-Fi stalls on a fast path must not pass for a slow bottleneck: a
+    // stall inflates one arrival gap, the 50 ms busy-time sample dilutes it.
+    void startupIgnoresStalls_data()
+    {
+        QTest::addColumn<int64_t>("everyUs");
+        QTest::addColumn<int64_t>("stallUs");
+        // Stalls land mid-burst (2 ms into a frame), where they count.
+        QTest::newRow("10ms/100ms") << int64_t(100'000) << int64_t(10'000);
+        QTest::newRow("30ms/100ms") << int64_t(100'000) << int64_t(30'000);
+        QTest::newRow("40ms/100ms") << int64_t(100'000) << int64_t(40'000);
+        QTest::newRow("60ms/200ms") << int64_t(200'000) << int64_t(60'000);
+    }
+    void startupIgnoresStalls()
+    {
+        QFETCH(int64_t, everyUs);
+        QFETCH(int64_t, stallUs);
+        LinkSim::Config c;
+        c.rateBps = 100'000'000;
+        c.delayUs = 2'000;
+        c.fps = 30;
+        c.queueUs = 200'000;
+        c.stallEveryUs = everyUs;
+        c.stallUs = stallUs;
+        c.stallPhaseUs = 2'000;
+        c.cc.maxBps = 27'600'000;
+        c.cc.startupCut = true;
+        LinkSim s(c);
+        s.run(3'000'000);
+        const auto st = s.cc.stats(s.now);
+        qInfo("100M with %lld ms stalls every %lld ms: startup sample %.1f Mbps, cuts %llu, target %.2f Mbps, "
+              "delay events %llu",
+              (long long)stallUs / 1000, (long long)everyUs / 1000, double(st.startupSampleBps) / 1e6,
+              (unsigned long long)st.startupCuts, double(st.targetBps) / 1e6, (unsigned long long)st.delayEvents);
+        QCOMPARE(st.startupCuts, 0u);
     }
 
     void ladderShape()

@@ -17,9 +17,22 @@ constexpr int64_t kPacingHoldUs = 10'000'000;
 constexpr int64_t kNearCongestionUs = 20'000'000;
 constexpr double kCeGain = 1.0 / 16.0;
 constexpr int kEcnCe = 3;
+// Start-up capacity sample: a packet counts when it queued >= 1 ms and at
+// least as long as the gap to the previous arrival (so the link was busy
+// for the whole gap); its rate is bytes / gap. Decided on the (upper)
+// median once >= 50 ms of such gaps from >= 4 packets are in; cut only if
+// the sample is below half the target. Watching ends with any congestion
+// signal or after 3 s.
+constexpr int64_t kBusyQueueUs = 1'000;
+constexpr int64_t kStartupBusyUs = 50'000;
+constexpr size_t kStartupPairs = 4;
+constexpr size_t kStartupMaxPairs = 4096;
+constexpr int64_t kStartupWatchUs = 3'000'000;
+constexpr double kStartupCutBelow = 0.5;
+constexpr double kStartupGain = 0.85;
 } // namespace
 
-CongestionController::CongestionController(Config cfg) : cfg_(cfg), log_(kLog)
+CongestionController::CongestionController(Config cfg) : cfg_(cfg), log_(kLog), startup_(cfg.startupCut)
 {
     cfg_.minBps = std::max<int64_t>(cfg_.minBps, 50'000);
     cfg_.maxBps = std::max(cfg_.maxBps, cfg_.minBps);
@@ -94,6 +107,7 @@ void CongestionController::onFeedback(const TransportFeedback& fb, int64_t nowUs
         const int64_t owd = e.arrivalUs - s->sendUs;
         reportMinOwd = std::min(reportMinOwd, owd);
         updateBase(nowUs, owd);
+        if (startup_) startupSample(*s, e.arrivalUs, owd);
         delivered_.emplace_back(e.arrivalUs, int64_t(s->bytes));
         deliveredAt_.push_back(nowUs);
         if (!newest || s->pn > newest->pn) {
@@ -162,7 +176,56 @@ void CongestionController::onFeedback(const TransportFeedback& fb, int64_t nowUs
     }
 
     ceAlpha_ = (1.0 - kCeGain) * ceAlpha_ + kCeGain * double(newCe) / double(newAcked);
+    if (startup_ && startupCut(nowUs)) return;
     control(nowUs, newLost, newCe);
+}
+
+void CongestionController::startupSample(const Sent& s, int64_t arrivalUs, int64_t owd)
+{
+    if (s.pn <= prevAckPn_) return; // reordered: no spacing information
+    const int64_t q = owd - baseOwd_;
+    lastQueueUs_ = q;
+    if (prevAckPn_ != 0) {
+        const int64_t gap = arrivalUs - prevAckArrival_;
+        if (gap >= 0 && q >= kBusyQueueUs && q >= gap && busyRates_.size() < kStartupMaxPairs) {
+            busyUs_ += gap;
+            // Arrivals have 64 us resolution: a zero gap is just "fast".
+            busyRates_.push_back(double(s.bytes) * 8e6 / double(std::max<int64_t>(gap, 1)));
+        }
+    }
+    prevAckPn_ = s.pn;
+    prevAckArrival_ = arrivalUs;
+}
+
+bool CongestionController::startupCut(int64_t nowUs)
+{
+    if (startupBeginUs_ == 0) startupBeginUs_ = nowUs;
+    if (lastCongestionUs_ != 0 || nowUs - startupBeginUs_ > kStartupWatchUs) {
+        startup_ = false;
+        return false;
+    }
+    if (busyRates_.size() < kStartupPairs || busyUs_ < kStartupBusyUs) return false;
+    startup_ = false;
+    const auto mid = busyRates_.begin() + std::ptrdiff_t(busyRates_.size() / 2);
+    std::nth_element(busyRates_.begin(), mid, busyRates_.end());
+    const double sample = *mid;
+    busyRates_ = {};
+    st_.startupSampleBps = int64_t(sample);
+    if (sample >= kStartupCutBelow * target_) return false;
+    const int64_t before = int64_t(target_);
+    // Below capacity in proportion to the queue already built, so it drains
+    // (as the delay cut does).
+    const double gain = std::min(kStartupGain, std::max(0.5, 1.0 - double(lastQueueUs_) / 400'000.0));
+    target_ = std::clamp(sample * gain, double(cfg_.minBps), double(cfg_.maxBps));
+    ++st_.startupCuts;
+    congestion(nowUs, before);
+    // The queue drains at (1 - gain) x capacity: no delay cut before then
+    // (cutting on the leftover queue overshoots down, then app-limited sends
+    // keep the target from coming back), and pace at the target meanwhile.
+    reduceHoldUs_ = std::min<int64_t>(int64_t(double(std::max<int64_t>(lastQueueUs_, 0)) / (1.0 - gain)), 1'000'000);
+    startupDrainUntilUs_ = nowUs + reduceHoldUs_;
+    lastUpdateUs_ = nowUs;
+    return true;
 }
 
 void CongestionController::congestion(int64_t nowUs, int64_t before)
@@ -214,6 +277,9 @@ void CongestionController::control(int64_t nowUs, uint64_t newLost, uint64_t new
 int64_t CongestionController::pacingBps(int64_t nowUs) const
 {
     if (lastCongestionUs_ == 0 || nowUs - lastCongestionUs_ > kPacingHoldUs) return 0;
+    // Draining the start-up queue: pace at the target, so what the pacer
+    // still holds from before the cut doesn't keep the link overloaded.
+    if (nowUs < startupDrainUntilUs_) return int64_t(target_);
     return int64_t(target_ * 1.5);
 }
 
