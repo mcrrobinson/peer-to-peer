@@ -60,10 +60,14 @@ struct HevcVtEncoder::Impl {
     OSStatus status = noErr;
     std::vector<uint8_t> annexB;
     bool key = false;
+    bool droppable = false;          // top temporal layer: nothing predicts from it
     std::optional<int64_t> ltrToken; // set if the frame is an LTR
 
     int64_t seq = 0;            // presentation index fed to VideoToolbox
     int refBack = 0;
+    bool layers = false;       // temporal layers on
+    bool lastDroppable = false;
+    std::optional<uint32_t> lastBase; // newest frame later frames may predict from
     uint64_t drops = 0;
     // Recent LTRs the receiver may still have, oldest first: our frame id,
     // VideoToolbox's token. Cleared on a keyframe (it empties the DPB).
@@ -103,10 +107,12 @@ struct HevcVtEncoder::Impl {
     {
         annexB.clear();
         key = true;
+        droppable = false;
         ltrToken.reset();
         if (CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, false); att && CFArrayGetCount(att) > 0) {
             auto* a = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(att, 0));
             key = !CFDictionaryContainsKey(a, kCMSampleAttachmentKey_NotSync);
+            droppable = !key && CFDictionaryGetValue(a, kCMSampleAttachmentKey_IsDependedOnByOthers) == kCFBooleanFalse;
             if (auto* t = static_cast<CFNumberRef>(CFDictionaryGetValue(a, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken))) {
                 int64_t v = 0;
                 if (CFNumberGetValue(t, kCFNumberSInt64Type, &v)) ltrToken = v;
@@ -138,6 +144,20 @@ struct HevcVtEncoder::Impl {
             annexB.insert(annexB.end(), data.begin() + std::ptrdiff_t(off), data.begin() + std::ptrdiff_t(off + len));
             off += len;
         }
+    }
+
+    // Two temporal layers: every other frame is in the top layer and no
+    // frame predicts from it, so losing one needs no repair. VideoToolbox
+    // honours this only with low-latency rate control, and takes it
+    // between frames (no keyframe; 1.0 = one layer again).
+    bool setLayers(bool on, QString* why)
+    {
+        const double fraction = on ? 0.5 : 1.0;
+        CfRef<CFNumberRef> n(CFNumberCreate(nullptr, kCFNumberDoubleType, &fraction));
+        if (!setProp(kVTCompressionPropertyKey_BaseLayerFrameRateFraction, n, "BaseLayerFrameRateFraction", why))
+            return false;
+        layers = on;
+        return true;
     }
 
     bool setProp(CFStringRef key, CFTypeRef value, const char* name, QString* why)
@@ -197,6 +217,7 @@ bool HevcVtEncoder::init(const Config& cfg, QString* why)
                    full ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2, "YCbCrMatrix",
                    why);
     if (!ok) return false;
+    if (d->cfg.temporalLayers && !d->setLayers(true, why)) return false;
     if ((st = VTCompressionSessionPrepareToEncodeFrames(d->session)) != noErr) {
         if (why) *why = QStringLiteral("VTCompressionSessionPrepareToEncodeFrames: %1").arg(st);
         return false;
@@ -311,8 +332,17 @@ bool HevcVtEncoder::encode(const VideoFrame& f, uint32_t id, bool forceKeyframe,
     d->refreshBase.reset();
     if (refreshBase || d->key || d->ltrToken)
         qCDebug(lcVt) << "frame" << id << (d->key ? "key" : "P") << "refresh from" << (refreshBase ? int(*refreshBase) : -1)
-                      << "ltr token" << (d->ltrToken ? *d->ltrToken : -1) << "bytes" << d->annexB.size();
-    d->refBack = d->key ? 0 : refreshBase ? int(id - *refreshBase) : 1;
+                      << "ltr token" << (d->ltrToken ? *d->ltrToken : -1) << "top layer" << d->droppable << "bytes" << d->annexB.size();
+    // A frame predicts from the newest base-layer frame (the previous frame
+    // without temporal layers), a refresh from the newest acked LTR.
+    d->refBack = d->key ? 0 : refreshBase ? int(id - *refreshBase) : d->lastBase ? int(id - *d->lastBase) : 1;
+    // VideoToolbox flags a refresh frame in the top layer as not depended
+    // on, yet the frames after it predict from it (they must: the receiver
+    // lacks what came before), and an LTR is meant to be referenced: both
+    // count as base-layer frames.
+    const bool droppable = d->droppable && !refreshBase && !d->ltrToken;
+    d->lastDroppable = droppable;
+    if (!droppable) d->lastBase = id;
     if (d->key) d->ltrs.clear(); // a keyframe starts a new chain
     if (d->ltrToken) {
         d->ltrs.emplace_back(id, *d->ltrToken);
@@ -327,6 +357,8 @@ bool HevcVtEncoder::encode(const VideoFrame& f, uint32_t id, bool forceKeyframe,
 }
 
 int HevcVtEncoder::lastRefBack() const { return d->refBack; }
+
+bool HevcVtEncoder::lastDroppable() const { return d->lastDroppable; }
 
 bool HevcVtEncoder::recoverFrom(uint32_t goodId)
 {
@@ -351,6 +383,14 @@ void HevcVtEncoder::setBitrateKbps(int kbps)
     CfRef<CFNumberRef> rate(cfInt(int64_t(kbps) * 1000));
     if (OSStatus st = VTSessionSetProperty(d->session, kVTCompressionPropertyKey_AverageBitRate, rate); st != noErr)
         qCWarning(lcVt) << "AverageBitRate" << kbps << "kbps:" << st;
+}
+
+void HevcVtEncoder::setTemporalLayers(bool on)
+{
+    if (on == d->layers || !d->session) return;
+    QString why;
+    if (!d->setLayers(on, &why)) qCWarning(lcVt).noquote() << why;
+    else qCInfo(lcVt) << "temporal layers" << (on ? "on" : "off");
 }
 
 uint64_t HevcVtEncoder::droppedFrames() const { return d->drops; }

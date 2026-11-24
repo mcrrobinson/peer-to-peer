@@ -359,6 +359,14 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
                                                           : nullptr;
     if (!in) return;
 
+    // Temporal layers while the path loses packets (and 10 s after): a lost
+    // droppable frame needs no repair, but layers cost compression, so not
+    // on a clean path. Disabled: in calls they cost more recoveries and
+    // keyframes than they save (plan.md, temporal layers).
+    constexpr bool kTemporalLayersOnLoss = false;
+    if (lossEstimate_.load() >= 0.005) lastLossyUs_ = now;
+    encoder_->setTemporalLayers(kTemporalLayersOnLoss && lastLossyUs_ >= 0 && now - lastLossyUs_ < 10'000'000);
+
     bool key = forceKeyframe_.exchange(false);
     // Keep frames for recovery about as far apart as a loss takes to come
     // back as a request (the receiver's grace + half a round trip).
@@ -372,7 +380,7 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     }
     const int64_t t0 = nowUs();
     size_t bytes = 0, parity = 0;
-    bool wasKey = false;
+    bool wasKey = false, droppable = false;
     int64_t encodedUs = 0;
     double fecRate = 0;
     const uint8_t codecId = uint8_t(sel_.codec);
@@ -384,6 +392,7 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     const size_t maxPayload = net::wire::kMaxPayload - (window ? WindowFecEncoder::overhead(windowFec_.window()) : 0);
     const bool ok = encoder_->encode(*in, key, [&](const uint8_t* data, size_t size, bool isKey) {
         wasKey |= isKey;
+        droppable = encoder_->droppable();
         bytes += size;
         if (!encodedUs) encodedUs = nowUs();
         PacketizeOptions opt;
@@ -457,6 +466,7 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     if (bytes == 0) return;
     ++st_.encoded;
     if (wasKey) ++st_.keyframes;
+    if (droppable) ++st_.droppableFrames;
     if (recovering && !wasKey) ++st_.recoveries;
     st_.bytes += bytes;
     st_.parityFragments += parity;

@@ -80,6 +80,7 @@ public:
         double reportedLoss = 0, fecRate = 0; // loss: the congestion controller's estimate
         int width = 0, height = 0;            // encoded size
         uint64_t framesSkipped = 0, rungSwitches = 0;
+        uint64_t droppableFrames = 0; // sent in the top temporal layer (nothing predicts from them)
         int rungKbps = 0, rungIndex = 0, rungCount = 0;
         double budgetKbps = 0, reopenMaxMs = 0;
         QString encoder, source;
@@ -144,6 +145,7 @@ private:
     std::atomic<int64_t> skipQueueUs_{50'000}; // pacer backlog above which new frames are skipped
     bool sendingPattern_ = false;
     std::atomic<double> lossEstimate_{0.0};
+    int64_t lastLossyUs_ = -1; // when the loss estimate last called for temporal layers
 
     std::mutex historyMutex_;
     std::deque<SentFrame> history_;

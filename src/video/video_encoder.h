@@ -57,6 +57,14 @@ public:
     // During |out|: frames back to the frame this one predicts from (0 for
     // a keyframe). FFmpeg's encoders: always the previous one.
     int refBack() const;
+    // During |out|: no later frame predicts from this one (a top temporal
+    // layer frame, native VideoToolbox HEVC), so the receiver may skip it
+    // when it is lost. False elsewhere.
+    bool droppable() const;
+    // Two temporal layers from the next frame on (native VideoToolbox HEVC;
+    // no-op elsewhere): every other frame droppable, at some compression
+    // cost. Off when opened.
+    void setTemporalLayers(bool on);
     // Loss recovery without a keyframe (native HEVC): the next frame
     // predicts from |goodFrameId|, which the receiver decoded, or from an
     // earlier frame of its chain. False if not possible: send a keyframe.

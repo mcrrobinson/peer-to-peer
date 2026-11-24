@@ -403,6 +403,26 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
             certificate keeps them (README). Not done: `macdeployqt` (the bundle uses Homebrew's Qt
             in place — fine on this machine, not distributable), hardened runtime / notarisation
             (needs a Developer ID), local-network prompt with discovery on (untested).
+      - [x] Temporal layers as unequal error protection — dropped (2026-11-24). Theory: with
+            two layers every other frame is droppable (nothing predicts from it), so losing one
+            needs no NACK / Recover, only the next base frame (the assembler already jumps to a
+            frame whose `refBack` it released). Spike: `BaseLayerFrameRateFraction` 0.5 works for
+            HEVC only with low-latency RC (ignored without), live between frames both ways (no
+            keyframe; switching on costs a ~3× frame burst); odd frames TemporalID 1,
+            IsDependedOnByOthers false, NAL TSA_R. Gotcha: a refresh frame landing in a top-layer
+            slot is flagged not depended on, but the next frames predict from it (treated as base;
+            so are LTR-marked ones). `HevcVtEncoder::setTemporalLayers` / `VideoEncoder::droppable()`,
+            `refBack` = to the newest base frame; no wire change. `test_vt_encoder`: receiver sim
+            following `refBack` decodes bit-identical, 0 keyframes from the switch. Results:
+            whole-frame loss 8%: recovery requests 13 → 7, frozen 37 → 20 of 300; but VT gives top
+            frames few bits (TL1 ~3 KB vs base ~11 KB in calls), so per packet loss (3%) only 7 of
+            29 lost frames were droppable: requests 23 → 20, frozen 73 → 62. Cost at equal rate,
+            720p pattern: −3.2 dB at 2 Mbps (36.4 → 33.2), −0.2 at 4 Mbps; smooth 300 kbps −2.6 dB
+            and more RC frame drops. Calls (no NACK/FEC, 5% loss, layers on from the first loss, 10
+            runs each, loaded machine): recovery requests 21.9 → 28.1, keyframes 1.6 → 2.5, PLIs
+            0.5 → 1.4, p95 67 → 55 ms (noise). Net loss: the code stays, off
+            (`kTemporalLayersOnLoss`). Pre-existing, seen on main too under load (~20 on 8 cores):
+            `congestionControlStaysOutOfTheWayOnLan` gets NACKs on a lossless loopback.
 
 Also outstanding: active A/V sync (latencies are reported only); the AV1 software encoder bug below.
 
