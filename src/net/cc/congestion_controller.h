@@ -14,7 +14,9 @@ namespace p2p::net::cc {
 //  * Queue delay: one-way delay (receiver arrival - our send time, so the
 //    clock offset cancels) minus a 30 s windowed minimum. The control signal
 //    is the minimum over the last 50 ms: the standing queue, not the burst
-//    of one frame's packets.
+//    of one frame's packets. A steady rise of the base itself over a minute
+//    (the receiver's clock running fast, e.g. NTP slewing) is measured and
+//    carried forward, so drift doesn't read as a growing queue.
 //  * L4S / ECN: the fraction of CE-marked packets feeds an EWMA alpha; on
 //    marks the rate drops by alpha/2 at most once per RTT (Prague style).
 //  * Delay: above the target the rate drops in proportion to the excess;
@@ -22,7 +24,9 @@ namespace p2p::net::cc {
 //    drains in ~400 ms. No further delay cut until that queue had time to
 //    drain (the signal lags the cut).
 //  * Loss: congestion only when it comes with queueing, or above 10%;
-//    random loss alone is left to NACK / FEC.
+//    random loss alone is left to NACK / FEC. Over 10% without a queue while
+//    sending at the target is a policer: the rate is capped at 0.9x delivered
+//    and not raised for 10 s.
 //  * Increase: fast (+50%/s) away from the last congestion point, slower
 //    (+12%/s) within 15% of it; held while the queue is above half the target and
 //    while the sender isn't using what it has (app limited).
@@ -45,6 +49,7 @@ public:
         int64_t queueDelayUs = 0, srttUs = 0;
         double lossRate = 0;      // smoothed (fast attack, slow decay), for FEC
         double ceAlpha = 0;
+        double skewPpm = 0;       // receiver clock drift being compensated (0 = none seen)
         uint64_t acked = 0, lost = 0, spuriousLost = 0, ceMarked = 0, reports = 0;
         uint64_t delayEvents = 0, lossEvents = 0, ceEvents = 0;
     };
@@ -78,6 +83,7 @@ private:
 
     Sent* lookup(uint64_t pn);
     void updateBase(int64_t nowUs, int64_t owd);
+    void updateSkew();
     void control(int64_t nowUs, uint64_t newLost, uint64_t newCe);
     void congestion(int64_t nowUs, int64_t before);
 
@@ -89,6 +95,8 @@ private:
     std::deque<std::pair<int64_t, int64_t>> baseBuckets_; // (bucket start, min owd)
     int64_t baseOwd_ = 0;
     bool haveBase_ = false;
+    std::deque<std::pair<int64_t, int64_t>> skewWindows_; // (window start, min owd)
+    double skew_ = 0;                                     // OWD drift, us per us (>= 0)
     std::deque<std::pair<int64_t, int64_t>> qSamples_;    // (time, min queue delay of one report)
     int64_t qdelay_ = 0;
     int64_t srtt_ = 0;
@@ -105,6 +113,8 @@ private:
     int64_t lastUpdateUs_ = 0, lastReduceUs_ = 0, reduceHoldUs_ = 0;
     int64_t lastCongestionUs_ = 0;
     double lastCongestionBps_ = 0;
+    double policerBps_ = 0;                               // ceiling after heavy loss without a queue
+    int64_t policerUntilUs_ = 0;
 
     std::array<RateWindow, kStreams> streamRate_{};
     Stats st_;

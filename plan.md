@@ -128,6 +128,20 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       ≥ 1-parity rounding still makes real FEC overhead larger than the displayed rate (e.g.
       "fec 9%" ≈ 50% real at 941 kbps). A prototype spreading parity across small frames fixed
       fixed-rate FEC but hurt 2%-loss runs under the old NACK timing; not retried since (f).
+      (h) Signal hardening (sim, `test_congestion`; LinkSim gained receiver clock skew, a token-bucket
+      policer and an app-limited source). Clock skew: ±50 ppm was harmless already (6 Mbps link,
+      5 min: 5.66 vs 5.64 Mbps at 0 ppm; the 30 s sliding min bounds it to ~1.5 ms), but +500 ppm (Linux
+      NTP slew limit) read as 15 ms of queue and pinned the rate at the 0.3 Mbps floor for good. Now the
+      minima of 10 s windows are tracked for 2 min; ≥ 6 windows each rising by a similar step (≥ 100 ppm)
+      are drift, carried forward onto the base (cap 1000 ppm): +500 ppm → 5.62–5.64 Mbps from minute 2,
+      estimate 500 ppm; skew ending → off within a window; a 6 → 3 Mbps decline over 2 min is not
+      mistaken for skew (0 ppm). Policer (> 10% loss, queue < target/2, sending ≥ 0.8× target): cap
+      0.9× delivered, no increase above it for 10 s. 3 Mbps policer: steady loss 5.9% → 0.5%, target
+      3.15 → 2.8 Mbps; first 5 s loss 17 → 15%. The send-rate gate matters: without it an app-limited
+      4 Mbps stream with 5% random loss was ratcheted to 0.94 Mbps (and `videoNackRecoversLoss` got a
+      rung switch + IDR). Per-stream send rates now expire (a stopped stream read its last rate forever).
+      Dropped: SCReAMv2 asymmetric CE α (attack 1/8, decay 1/128) lowered 60 s L4S utilisation
+      (6 Mbps 82.7 → 80.7%, 10 Mbps 73.5 → 71.9%); the frame bursts hitting the 2 ms step limit it, not α.
       Verified with real netem `bottleneck` + GUI (camera 1080p60 one way, pattern back):
       `--cc off` → 87–90% loss, video ~1 frame / 30 s, 0.4–1 s latency, ~40% audio concealed;
       `--cc on` → 59 fps both ways, p95 40–75 ms, audio <1% concealed, ~58 ms.

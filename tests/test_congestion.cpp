@@ -28,6 +28,10 @@ struct LinkSim {
         int64_t queueUs = 100'000;     // drop-tail buffer, in drain time
         int64_t ceThresholdUs = 0;     // L4S step marking (0 = no ECN marks)
         double randomLoss = 0.0;
+        double skewPpm = 0.0;          // receiver clock runs this much fast (+) or slow (-)
+        int64_t policerBps = 0;        // token-bucket policer before the queue (0 = none)
+        int64_t policerBurstBytes = 15'000;
+        int64_t appLimitBps = 0;       // the source never sends video above this (0 = follows the target)
         int fps = 60;
         CongestionController::Config cc;
     };
@@ -55,6 +59,22 @@ struct LinkSim {
     double sumQueue = 0;
     uint64_t queueSamples = 0, lost = 0, targetSamples = 0;
     double sumTarget = 0;
+    double policerTokens = -1;
+    int64_t policerAtUs = 0;
+
+    // The receiver's clock: skewed relative to the sender's (continuous when
+    // the skew changes).
+    int64_t skewFromUs = 0, skewOffsetUs = 0;
+    int64_t rxClock(int64_t t) const
+    {
+        return t + skewOffsetUs + int64_t(double(t - skewFromUs) * cfg.skewPpm * 1e-6);
+    }
+    void setSkew(double ppm)
+    {
+        skewOffsetUs = rxClock(now) - now;
+        skewFromUs = now;
+        cfg.skewPpm = ppm;
+    }
 
     void send(size_t bytes, uint8_t stream)
     {
@@ -64,6 +84,17 @@ struct LinkSim {
         if (cfg.randomLoss > 0 && std::uniform_real_distribution<>(0, 1)(rng) < cfg.randomLoss) {
             ++lost;
             return;
+        }
+        if (cfg.policerBps > 0) {
+            if (policerTokens < 0) policerTokens = double(cfg.policerBurstBytes);
+            policerTokens = std::min(double(cfg.policerBurstBytes),
+                                     policerTokens + double(now - policerAtUs) * double(cfg.policerBps) / 8e6);
+            policerAtUs = now;
+            if (policerTokens < double(bytes)) {
+                ++lost;
+                return;
+            }
+            policerTokens -= double(bytes);
         }
         const int64_t start = std::max(now, linkFreeUs);
         const int64_t queued = start - now;
@@ -88,7 +119,8 @@ struct LinkSim {
             nextAudioUs = now + 10'000;
         }
         if (now >= nextFrameUs) {
-            const double videoBps = std::max(0.0, double(cc.targetBps() - cc.streamBps(0)));
+            double videoBps = std::max(0.0, double(cc.targetBps() - cc.streamBps(0)));
+            if (cfg.appLimitBps > 0) videoBps = std::min(videoBps, double(cfg.appLimitBps));
             size_t bytes = size_t(videoBps / 8.0 / cfg.fps);
             while (bytes > 0) {
                 const size_t n = std::min<size_t>(bytes, 1200);
@@ -105,12 +137,12 @@ struct LinkSim {
             if (pace) pacerNextUs = std::max(pacerNextUs, now - 1'000) + int64_t(double(n) * 8e6 / double(pace));
         }
         while (!inFlight.empty() && inFlight.front().at <= now) {
-            rx.onPacket(inFlight.front().pn, now, inFlight.front().ecn);
+            rx.onPacket(inFlight.front().pn, rxClock(now), inFlight.front().ecn);
             ++w.delivered;
             inFlight.pop_front();
         }
         if (now >= nextFeedbackUs && rx.hasNew()) {
-            if (auto fb = rx.build(now, TransportFeedback::maxEntries(1400))) feedback.push_back({now + cfg.delayUs, *fb});
+            if (auto fb = rx.build(rxClock(now), TransportFeedback::maxEntries(1400))) feedback.push_back({now + cfg.delayUs, *fb});
             nextFeedbackUs = now + 10'000;
         }
         while (!feedback.empty() && feedback.front().at <= now) {
@@ -279,6 +311,35 @@ private slots:
         QCOMPARE(w.lossRate, 0.0);
     }
 
+    // Long-run L4S utilisation and queue on a few links (a regression floor;
+    // the 2 ms step marks frame bursts, which is what limits it here).
+    void l4sUtilisation_data()
+    {
+        QTest::addColumn<int>("mbps");
+        QTest::addColumn<int>("delayMs");
+        QTest::newRow("3M 2ms") << 3 << 2;
+        QTest::newRow("6M 2ms") << 6 << 2;
+        QTest::newRow("6M 15ms") << 6 << 15;
+        QTest::newRow("10M 5ms") << 10 << 5;
+    }
+    void l4sUtilisation()
+    {
+        QFETCH(int, mbps);
+        QFETCH(int, delayMs);
+        LinkSim::Config c;
+        c.rateBps = int64_t(mbps) * 1'000'000;
+        c.delayUs = int64_t(delayMs) * 1000;
+        c.ceThresholdUs = 2'000;
+        c.cc.maxBps = 12'000'000;
+        LinkSim s(c);
+        s.run(5'000'000);
+        const auto w = s.run(60'000'000);
+        qInfo("L4S %dM %d ms: utilisation %.1f%%, queue avg %.2f ms max %.1f ms", mbps, delayMs,
+              100 * w.avgTargetBps / double(c.rateBps), w.avgQueueUs / 1000, w.maxQueueUs / 1000);
+        QVERIFY2(w.avgTargetBps > 0.65 * double(c.rateBps), qPrintable(QString::number(w.avgTargetBps)));
+        QVERIFY2(w.avgQueueUs < 5'000, qPrintable(QString::number(w.avgQueueUs)));
+    }
+
     void randomLossIsNotCongestion()
     {
         LinkSim::Config c;
@@ -303,6 +364,145 @@ private slots:
         s.run(10'000'000);
         report("ramp from 0.5M", s, s.run(1'000'000));
         QVERIFY2(s.cc.targetBps() >= 11'000'000, qPrintable(QString::number(s.cc.targetBps())));
+    }
+
+    // Sender and receiver clocks drift apart (crystals, NTP slewing): the
+    // one-way delay grows or shrinks by |ppm| us per second on its own. The
+    // windowed base must not turn that into false queueing over a long call.
+    void clockSkewDoesNotCreep_data()
+    {
+        QTest::addColumn<double>("ppm");
+        QTest::addColumn<int>("stopAfterMinute"); // skew ends (slewing done); -1 = never
+        QTest::newRow("0") << 0.0 << -1;
+        QTest::newRow("+50") << 50.0 << -1;
+        QTest::newRow("-50") << -50.0 << -1;
+        QTest::newRow("+200") << 200.0 << -1;
+        QTest::newRow("+500") << 500.0 << -1;
+        QTest::newRow("-500") << -500.0 << -1;
+        QTest::newRow("+500 then 0") << 500.0 << 2;
+    }
+    void clockSkewDoesNotCreep()
+    {
+        QFETCH(double, ppm);
+        QFETCH(int, stopAfterMinute);
+        LinkSim::Config c;
+        c.rateBps = 6'000'000;
+        c.delayUs = 2'000;
+        c.cc.maxBps = 12'000'000;
+        c.skewPpm = ppm;
+        LinkSim s(c);
+        s.run(10'000'000);
+        for (int m = 0; m < 5; ++m) {
+            if (m == stopAfterMinute) s.setSkew(0);
+            double sumEst = 0, sumTrue = 0, sumTarget = 0, worstTrue = 0;
+            for (int i = 0; i < 60; ++i) {
+                const auto w = s.run(1'000'000);
+                sumTarget += w.avgTargetBps;
+                sumTrue += w.avgQueueUs;
+                worstTrue = std::max(worstTrue, w.avgQueueUs);
+                sumEst += double(s.cc.stats(s.now).queueDelayUs);
+            }
+            const double skewEst = s.cc.stats(s.now).skewPpm;
+            qInfo("skew %+.0f ppm minute %d: target avg %.2f Mbps, est queue %.1f ms, true mean queue %.1f ms "
+                  "(worst 1 s %.1f), delay events %llu, skew est %.0f ppm",
+                  s.cfg.skewPpm, m + 1, sumTarget / 60 / 1e6, sumEst / 60 / 1000, sumTrue / 60 / 1000,
+                  worstTrue / 1000, (unsigned long long)s.cc.stats(s.now).delayEvents, skewEst);
+            // The first minute may not have enough history for a large skew.
+            if (m == 0) continue;
+            QVERIFY2(sumTarget / 60 > 0.85 * double(c.rateBps), qPrintable(QString::number(sumTarget / 60)));
+            QVERIFY2(worstTrue < 15'000, qPrintable(QString::number(worstTrue)));
+            const double truth = s.cfg.skewPpm;
+            if (truth < 100) {
+                if (m > stopAfterMinute) QCOMPARE(skewEst, 0.0);
+            } else {
+                QVERIFY2(std::abs(skewEst - truth) < 0.1 * truth, qPrintable(QString::number(skewEst)));
+            }
+        }
+    }
+
+    // A 4 Mbps source on a fat pipe with 5% random loss: some 250 ms windows
+    // exceed 10% by chance. With the sender app limited that must not read
+    // as a policer at the delivered rate (that would cut below the stream).
+    void appLimitedRandomLossIsNotAPolicer()
+    {
+        LinkSim::Config c;
+        c.rateBps = 100'000'000;
+        c.randomLoss = 0.05;
+        c.appLimitBps = 4'000'000;
+        c.cc.maxBps = 12'000'000;
+        LinkSim s(c);
+        s.run(2'000'000);
+        int64_t lowest = s.cc.targetBps();
+        for (int i = 0; i < 600; ++i) {
+            s.run(100'000);
+            lowest = std::min(lowest, s.cc.targetBps());
+        }
+        report("app limited 4M, 5% random loss", s, s.run(1'000'000));
+        qInfo("lowest target %.2f Mbps", double(lowest) / 1e6);
+        QVERIFY2(lowest > 5'000'000, qPrintable(QString::number(lowest)));
+    }
+
+    // The bottleneck shrinks slowly (6 to 3 Mbps over 2 min): the queue's
+    // minimum rises for a while, but it is real and must not be learned as
+    // clock drift.
+    void slowCapacityDeclineIsNotSkew()
+    {
+        LinkSim::Config c;
+        c.rateBps = 6'000'000;
+        c.delayUs = 2'000;
+        c.cc.maxBps = 12'000'000;
+        LinkSim s(c);
+        s.run(10'000'000);
+        double maxSkew = 0, maxAvgQueue = 0;
+        for (int i = 0; i < 180; ++i) {
+            s.cfg.rateBps = std::max<int64_t>(3'000'000, 6'000'000 - int64_t(i) * 25'000);
+            const auto w = s.run(1'000'000);
+            maxSkew = std::max(maxSkew, s.cc.stats(s.now).skewPpm);
+            maxAvgQueue = std::max(maxAvgQueue, w.avgQueueUs);
+        }
+        report("6 to 3M over 2 min", s, s.run(1'000'000));
+        qInfo("max skew est %.0f ppm, worst 1 s mean queue %.1f ms", maxSkew, maxAvgQueue / 1000);
+        QCOMPARE(maxSkew, 0.0);
+        QVERIFY2(maxAvgQueue < 15'000, qPrintable(QString::number(maxAvgQueue)));
+    }
+
+    // A token-bucket policer drops what exceeds its rate without queueing,
+    // so the delay signal never fires; only the loss path can find the rate.
+    void policerFindsRate()
+    {
+        LinkSim::Config c;
+        c.rateBps = 100'000'000;
+        c.delayUs = 5'000;
+        c.policerBps = 3'000'000;
+        c.cc.maxBps = 12'000'000;
+        LinkSim s(c);
+        report("policer 3M (first 5 s)", s, s.run(5'000'000));
+        const auto w = s.run(20'000'000);
+        report("policer 3M steady", s, w);
+        QVERIFY2(w.lossRate < 0.02, qPrintable(QString::number(w.lossRate)));
+        QVERIFY2(w.avgTargetBps > 0.85 * 3e6 && w.avgTargetBps < 1.05 * 3e6, qPrintable(QString::number(w.avgTargetBps)));
+        // The policer goes away: the hold ends and the rate climbs back.
+        s.cfg.policerBps = 0;
+        report("policer lifted (15 s)", s, s.run(15'000'000));
+        QVERIFY2(s.cc.targetBps() > 9'000'000, qPrintable(QString::number(s.cc.targetBps())));
+    }
+
+    // A stream that stops sending must not keep its last rate forever (the
+    // video budget subtracts the audio rate).
+    void streamRateExpires()
+    {
+        CongestionController cc;
+        int64_t t = 1'000'000;
+        uint64_t pn = 1;
+        for (; t < 3'000'000; t += 10'000) cc.onPacketSent(pn++, t, 160, 0);
+        const int64_t live = cc.streamBps(0);
+        qInfo("audio live %lld bps", (long long)live);
+        QVERIFY(live > 100'000 && live < 150'000);
+        // Audio stops; the video stream keeps sending.
+        for (; t < 5'000'000; t += 10'000) cc.onPacketSent(pn++, t, 1200, 1);
+        qInfo("audio 2 s after stopping: %lld bps", (long long)cc.streamBps(0));
+        QCOMPARE(cc.streamBps(0), int64_t(0));
+        QVERIFY(cc.streamBps(1) > 900'000); // the live one is still measured
     }
 
     void ladderShape()

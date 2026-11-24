@@ -8,6 +8,15 @@ namespace p2p::net::cc {
 namespace {
 constexpr int64_t kBaseBucketUs = 1'000'000;
 constexpr size_t kBaseBuckets = 30;
+// Clock skew: minima over 10 s windows, up to 2 min of them. Skew is only
+// believed when at least 6 completed windows (60 s) each rose by a similar
+// step: a real queue under this controller is drained by its cuts long
+// before that, a skewed clock keeps rising whatever the rate.
+constexpr int64_t kSkewWindowUs = 10'000'000;
+constexpr size_t kSkewWindows = 12;
+constexpr size_t kSkewMinWindows = 6;
+constexpr double kSkewMin = 100e-6;  // below this the inflation is < 3 ms: harmless
+constexpr double kSkewMax = 1000e-6;
 constexpr int64_t kQueueWindowUs = 50'000;
 constexpr int64_t kDeliveredWindowUs = 300'000;
 constexpr int64_t kDeliveredMinSpanUs = 100'000;
@@ -15,6 +24,7 @@ constexpr int64_t kLossWindowUs = 250'000;
 constexpr int64_t kRateWindowUs = 500'000;
 constexpr int64_t kPacingHoldUs = 10'000'000;
 constexpr int64_t kNearCongestionUs = 20'000'000;
+constexpr int64_t kPolicerHoldUs = 10'000'000;
 constexpr double kCeGain = 1.0 / 16.0;
 constexpr int kEcnCe = 3;
 } // namespace
@@ -42,6 +52,11 @@ void CongestionController::onPacketSent(uint64_t pn, int64_t nowUs, size_t bytes
         auto& r = streamRate_[stream];
         if (r.startUs == 0) r.startUs = nowUs;
         r.bytes += bytes;
+    }
+    // Every stream's window closes on time, sending or not, so one that
+    // stops falls to 0 instead of keeping its last rate.
+    for (auto& r : streamRate_) {
+        if (r.startUs == 0) continue;
         const int64_t dt = nowUs - r.startUs;
         if (dt >= kRateWindowUs) {
             r.bps = int64_t(double(r.bytes) * 8e6 / double(dt));
@@ -56,6 +71,24 @@ int64_t CongestionController::streamBps(uint8_t stream) const
     return stream < kStreams ? streamRate_[stream].bps : 0;
 }
 
+void CongestionController::updateSkew()
+{
+    // Completed windows only (the newest is still filling).
+    skew_ = 0;
+    const size_t n = skewWindows_.size() - 1;
+    if (n < kSkewMinWindows) return;
+    const auto& first = skewWindows_.front();
+    const auto& last = skewWindows_[n - 1];
+    const double slope = double(last.second - first.second) / double(last.first - first.first);
+    if (slope < kSkewMin) return;
+    const double step = slope * double(kSkewWindowUs);
+    for (size_t i = 1; i < n; ++i) {
+        const double d = double(skewWindows_[i].second - skewWindows_[i - 1].second);
+        if (d < 0.25 * step || d > 4.0 * step) return; // not a steady drift
+    }
+    skew_ = std::min(slope, kSkewMax);
+}
+
 void CongestionController::updateBase(int64_t nowUs, int64_t owd)
 {
     if (baseBuckets_.empty() || nowUs - baseBuckets_.back().first >= kBaseBucketUs) {
@@ -64,8 +97,17 @@ void CongestionController::updateBase(int64_t nowUs, int64_t owd)
     } else {
         baseBuckets_.back().second = std::min(baseBuckets_.back().second, owd);
     }
+    if (skewWindows_.empty() || nowUs - skewWindows_.back().first >= kSkewWindowUs) {
+        skewWindows_.emplace_back(nowUs, owd);
+        while (skewWindows_.size() > kSkewWindows) skewWindows_.pop_front();
+        updateSkew();
+    } else {
+        skewWindows_.back().second = std::min(skewWindows_.back().second, owd);
+    }
+    // Each bucket's minimum, carried forward by the drift since it was taken.
     baseOwd_ = std::numeric_limits<int64_t>::max();
-    for (const auto& b : baseBuckets_) baseOwd_ = std::min(baseOwd_, b.second);
+    for (const auto& b : baseBuckets_)
+        baseOwd_ = std::min(baseOwd_, b.second + int64_t(skew_ * double(nowUs - b.first)));
     haveBase_ = true;
 }
 
@@ -196,6 +238,17 @@ void CongestionController::control(int64_t nowUs, uint64_t newLost, uint64_t new
         reduceHoldUs_ = std::min<int64_t>(q, 200'000);
     } else if (newLost > 0 && canReduce && (q > tgt / 2 || windowLoss_ > 0.1)) {
         target_ *= windowLoss_ > 0.1 ? 1.0 - 0.5 * std::min(windowLoss_, 0.5) : 0.85;
+        // Heavy loss without a queue while sending what the target allows: a
+        // policer, and what got through is its rate. Held there for a while:
+        // probing above it only buys more loss. (App limited, delivered is
+        // just the stream's rate and random loss would ratchet it down.)
+        int64_t sentBps = 0;
+        for (const auto& r : streamRate_) sentBps += r.bps;
+        if (windowLoss_ > 0.1 && q < tgt / 2 && deliveredBps_ > 0 && double(sentBps) > 0.8 * double(before)) {
+            policerBps_ = 0.9 * double(deliveredBps_);
+            policerUntilUs_ = nowUs + kPolicerHoldUs;
+            target_ = std::min(target_, policerBps_);
+        }
         ++st_.lossEvents;
         congestion(nowUs, before);
         reduceHoldUs_ = 0;
@@ -205,7 +258,8 @@ void CongestionController::control(int64_t nowUs, uint64_t newLost, uint64_t new
             const bool near = lastCongestionUs_ != 0 && nowUs - lastCongestionUs_ < kNearCongestionUs &&
                               target_ > 0.85 * lastCongestionBps_ && target_ < 1.15 * lastCongestionBps_;
             const double perSecond = near ? 0.12 : 0.5;
-            target_ *= 1.0 + perSecond * double(dt) / 1e6;
+            const double up = target_ * (1.0 + perSecond * double(dt) / 1e6);
+            target_ = nowUs < policerUntilUs_ ? std::max(target_, std::min(up, policerBps_)) : up;
         }
     }
     target_ = std::clamp(target_, double(cfg_.minBps), double(cfg_.maxBps));
@@ -227,6 +281,7 @@ CongestionController::Stats CongestionController::stats(int64_t nowUs) const
     s.srttUs = srtt_;
     s.lossRate = lossRate_;
     s.ceAlpha = ceAlpha_;
+    s.skewPpm = skew_ * 1e6;
     return s;
 }
 
