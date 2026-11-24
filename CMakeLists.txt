@@ -108,11 +108,14 @@ elseif(APPLE)
     target_sources(p2pcore PRIVATE src/video/codec_probe_macos.cpp src/video/camera_avfoundation.mm
                                    src/video/cv_image.h src/video/cv_image.cpp
                                    src/video/screen_sck.mm
-                                   src/video/hevc_vt_encoder.cpp)
-    set_source_files_properties(src/video/camera_avfoundation.mm src/video/screen_sck.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+                                   src/video/hevc_vt_encoder.cpp
+                                   src/video/metal_scaler.h src/video/metal_scaler.mm)
+    set_source_files_properties(src/video/camera_avfoundation.mm src/video/screen_sck.mm src/video/metal_scaler.mm
+                                PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(p2pcore PRIVATE "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo"
                                           "-framework CoreFoundation" "-framework AVFoundation" "-framework Foundation"
-                                          "-framework ScreenCaptureKit" "-framework CoreGraphics")
+                                          "-framework ScreenCaptureKit" "-framework CoreGraphics"
+                                          "-framework Metal" "-framework IOSurface")
 else()
     target_sources(p2pcore PRIVATE src/video/codec_probe_generic.cpp src/video/camera_none.cpp
                                    src/video/screen_none.cpp)
@@ -195,6 +198,11 @@ if(P2P_BUILD_TESTS)
         qt_add_executable(test_vt_encoder tests/test_vt_encoder.cpp)
         target_link_libraries(test_vt_encoder PRIVATE p2pcore Qt6::Test "-framework CoreVideo" "-framework CoreFoundation")
         add_test(NAME test_vt_encoder COMMAND test_vt_encoder)
+        # GPU downscale (Metal) vs VTPixelTransfer: picture quality, time.
+        qt_add_executable(test_gpu_scaler tests/test_gpu_scaler.cpp)
+        target_link_libraries(test_gpu_scaler PRIVATE p2pcore Qt6::Test "-framework CoreVideo" "-framework CoreFoundation"
+                              "-framework VideoToolbox")
+        add_test(NAME test_gpu_scaler COMMAND test_gpu_scaler)
         # The real camera (skips unless access was already granted).
         qt_add_executable(test_camera_macos tests/test_camera_macos.mm)
         set_source_files_properties(tests/test_camera_macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

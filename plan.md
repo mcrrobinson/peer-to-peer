@@ -368,8 +368,8 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
             Calls: 720p30 enc 4.1 ms, 1080p30 enc 7.2 ms, capture→decoded 50–55 ms; local preview
             capture→screen 56 ms; `--sim-rate 800` → 480×270 GPU-scaled, no errors. The GPU scaler
             filters softer than a box (−1.7 dB at 1/2, −6 dB at 1/4 on a smooth picture vs box +
-            CPU path; `DownsamplingMode` changes nothing). Tests: `test_camera_macos` (real camera,
-            skips unless access already granted), `test_vt_encoder::takesGpuFrames`. 13/13 suites.
+            CPU path; `DownsamplingMode` changes nothing; really a shifted grid, step 6). Tests:
+            `test_camera_macos` (real camera, skips unless access already granted), `test_vt_encoder::takesGpuFrames`. 13/13 suites.
             Glass-to-glass (2026-11-23, `tools/latency_probe/mirror_macos.sh`: built-in camera
             through a mirror at the probe window, 720p30, loopback, 84 flashes): call (remote view)
             median 136 ms, p95 156; self view 125 / 139 ms. The call adds ~11 ms; our logs put
@@ -403,6 +403,33 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
             certificate keeps them (README). Not done: `macdeployqt` (the bundle uses Homebrew's Qt
             in place — fine on this machine, not distributable), hardened runtime / notarisation
             (needs a Developer ID), local-network prompt with discovery on (untested).
+      - [x] 6 Metal downscale (2026-11-24). Theory was "VTPixelTransfer filters soft" (−1.7 / −6 dB
+            vs box at 1/2, 1/4). Measured against an analytic reference (sums of sinusoids: ideal =
+            passband waves at each output sample's true position): VT samples each plane on a
+            corner-aligned grid (picture moved up-left (s−1)/2 source px, chroma vertically s−1:
+            misregistered), which is all of the smooth-picture loss; its filter alone is sharp at
+            1/2 (rings 6–13%) but blurs/aliases below. `metal_scaler.mm` (`MetalNv12Scaler`):
+            separable Lanczos-2 widened by the ratio, centred luma grid, MPEG-2/HEVC chroma siting,
+            compute on the IOSurface planes (R8/RG8 → R32F/RG32F tmp → pool buffer), one threadgroup
+            reads its source span once into threadgroup memory; device/pipelines once per process;
+            waits for the GPU; VT stays as fallback (no Metal, format/range mismatch). Lanczos-3 was
+            +0.4–1 dB after encoding but rings 8–17% (L2 4–11%, ≤ VT's at 1/2). VT options tried
+            first: a full-size clean aperture with a sub-pixel offset is ignored; DownsamplingMode
+            changes nothing. `test_gpu_scaler` (1080p → ladder sizes): before encoding, luma PSNR
+            vs ideal VT → Metal: smooth 56.0/50.7/46.6/41.8 → 57.4/58.0/58.5/58.8 dB (3/4, 1/2,
+            3/8, 1/4); detail 31.8/26.3/25.1/23.8 → 36.0/43.4/43.4/43.4; chroma detail
+            40.6/35.0/33.3/31.8 → 53.5/54.0/54.4/54.5. Forgiving VT its shift (its own grid) its
+            detail luma is 39.2/43.0/37.2/35.3: Metal −3.2 at 3/4, level at 1/2, +6/+8 below. After
+            HEVC at the rung's rate (2500/1500/800/400 kbps, same bits ±10%): 30.1/25.8/24.9/23.5 →
+            33.6/35.0/34.1/34.3 dB (+3.6..+10.8); VT on its own grid 34.4/34.9/32.9/31.9, i.e. the
+            filter alone is −0.7/+0.1/+1.2/+2.4 dB, the rest is the shift. `test_vt_encoder::
+            takesGpuFrames` now level with the box (51.0 vs 50.2 at 1/2, 46.8 vs 46.3 at 1/4; was
+            −1.7/−6) and asserts it. Cost: 1080p → rung 1.2–2.1 ms per frame (GPU 0.7–1.3 ms +
+            ~0.45 ms submit/wake) vs VT 0.9–1.1 ms; with load average 15–20 (parallel builds) Metal
+            went to 2.8–5.3 ms while VT stayed ~1 ms (VT isn't on the GPU queue, apparently). So
+            scaled rungs gain ~0.3–1 ms of send latency, more when the GPU is busy. Not done: SWS_AREA
+            on the CPU path (swscale's bilinear already widens when shrinking), SCK-side scaling
+            for text screens. If the latency shows in calls, gate Metal to ratios below 1/2.
 
 Also outstanding: active A/V sync (latencies are reported only); the AV1 software encoder bug below.
 
@@ -412,6 +439,9 @@ Also outstanding: active A/V sync (latencies are reported only); the AV1 softwar
 - FFmpeg's hevc_vaapi on Mesa outputs 1088 lines for 1080 input with no crop info — send display size.
   Mesa codes HEVC at 64-aligned width / 16-aligned height but honours a conformance window in the
   packed SPS (the native encoder writes one).
+- VTPixelTransferSession scales each NV12 plane on its own corner-aligned grid (output i ← source
+  i·s): the picture shifts up-left by (s−1)/2 px and chroma doesn't line up with luma. Comparing a
+  scaler with a box-averaged reference hides which part is grid and which is filter.
 - Mesa radeonsi rewrites the HEVC slice header from the fields it parses out of the packed one
   (RPS included) and applies VA rate-control buffers on any picture, not just IDRs.
 - Debian's libopus lacks DRED; the local static build interposes over the copy libavcodec loads.

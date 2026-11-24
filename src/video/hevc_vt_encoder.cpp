@@ -1,4 +1,5 @@
 #include "video/hevc_vt_encoder.h"
+#include "video/metal_scaler.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -49,7 +50,8 @@ void appendStartCode(std::vector<uint8_t>& v) { v.insert(v.end(), {0, 0, 0, 1});
 struct HevcVtEncoder::Impl {
     Config cfg;
     VTCompressionSessionRef session = nullptr;
-    VTPixelTransferSessionRef scaler = nullptr; // GPU frames of another size
+    MetalNv12Scaler metalScaler;                 // GPU frames of another size
+    VTPixelTransferSessionRef scaler = nullptr; // fallback for those
 
     // Filled by the output callback (VideoToolbox's thread) for |waitingSeq|.
     std::mutex m;
@@ -224,7 +226,11 @@ bool HevcVtEncoder::encode(const VideoFrame& f, uint32_t id, bool forceKeyframe,
         }
     }
     CfRef<CVPixelBufferRef> pbRef(pb);
-    if (gpuPb && pb != gpuPb) {
+    if (gpuPb && pb != gpuPb && d->metalScaler.scale(gpuPb, pb)) {
+        // Scaled on the GPU (Metal).
+    } else if (gpuPb && pb != gpuPb) {
+        // Fallback (no Metal, another pixel format or range): VideoToolbox's
+        // scaler (shifted grid, blurrier below 1/2: tests/test_gpu_scaler.cpp).
         if (!d->scaler) {
             OSStatus st = VTPixelTransferSessionCreate(nullptr, &d->scaler);
             if (st != noErr) {
@@ -232,7 +238,6 @@ bool HevcVtEncoder::encode(const VideoFrame& f, uint32_t id, bool forceKeyframe,
                 return false;
             }
             // Whole picture into the whole buffer (aspect kept by the ladder).
-            // Its filter is smoother than a box average (filtered, no aliasing).
             VTSessionSetProperty(d->scaler, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Normal);
         }
         const OSStatus st = VTPixelTransferSessionTransferImage(d->scaler, gpuPb, pb);

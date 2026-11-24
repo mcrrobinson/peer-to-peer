@@ -406,8 +406,8 @@ private slots:
         QFETCH(int, w);
         QFETCH(int, h);
         // Reference: the same pictures scaled on the CPU (box average) and
-        // sent as CPU frames. Smooth pictures: the GPU scaler's filter is
-        // softer than a box, which would only show on edges and noise.
+        // sent as CPU frames. Smooth pictures: any decent filter agrees with
+        // a box on them (filter quality: test_gpu_scaler).
         VideoEncoder enc, cpuEnc;
         if (!openNative(enc, w, h, 4000) || !openNative(cpuEnc, w, h, 4000)) QSKIP("no native VideoToolbox HEVC encoder");
         QVERIFY(enc.takesGpuFrames());
@@ -448,9 +448,11 @@ private slots:
               "frames %.1f dB",
               w, h, worst, cpuWorst);
         QVERIFY(frames >= 18);
-        // Wrong geometry or colours would be far below 30 dB; at 1/4 size
-        // the softer GPU filter costs ~6 dB against the box (40 vs 46 dB).
+        // Wrong geometry or colours would be far below 30 dB. Metal scaler:
+        // level with the box (51.0 vs 50.2 dB at 1/2, 46.8 vs 46.3 at 1/4);
+        // VTPixelTransfer was 1.7 / 6 dB below it (its grid is shifted).
         QVERIFY2(worst > 35, "GPU frames don't match the (scaled) source");
+        QVERIFY2(worst > cpuWorst - 1, "GPU-scaled frames worse than box-scaled ones");
     }
 
     void signalsColours()
