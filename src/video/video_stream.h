@@ -74,6 +74,7 @@ public:
         uint64_t captured = 0, encoded = 0, keyframes = 0, pliReceived = 0, bytes = 0, encodeErrors = 0;
         uint64_t recoverReceived = 0, recoveries = 0; // requests; frames sent that predict from the receiver's last
         uint64_t nackItems = 0, retransmitted = 0, retransmitMisses = 0, parityFragments = 0;
+        uint64_t resendParity = 0; // parity packets protecting resends
         uint64_t fecPerFrameFrames = 0, fecWindowFrames = 0; // Fec::Hybrid's choices
         double encodeAvgMs = 0, encodeMaxMs = 0;
         double kbps = 0, fps = 0;

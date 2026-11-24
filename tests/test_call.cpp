@@ -251,12 +251,15 @@ private slots:
         const auto rx = *b->mediaSession()->videoRecvStats();
         const auto tx = *a->mediaSession()->videoSendStats();
         qInfo("%s: path loss %.1f%%, decoded %llu (recovered %llu: fec frags %llu, resent useful %llu), "
-              "lost %llu, pli %llu, keyframes %llu, parity %llu, nack items %llu, latency avg %.1f p95 %.1f ms",
+              "lost %llu, pli %llu, keyframes %llu, parity %llu, nack items %llu, resent %llu + parity %llu "
+              "(rebuilt %llu), recoveries %llu, latency avg %.1f p95 %.1f ms",
               label, rx.pathLoss * 100, (unsigned long long)rx.decoded, (unsigned long long)rx.recoveredDecoded,
               (unsigned long long)rx.assembler.fecRecoveredFragments,
               (unsigned long long)rx.assembler.retransmitsUseful, (unsigned long long)rx.assembler.framesLost,
               (unsigned long long)rx.pliSent, (unsigned long long)tx.keyframes,
-              (unsigned long long)tx.parityFragments, (unsigned long long)tx.nackItems, rx.latencyAvgMs,
+              (unsigned long long)tx.parityFragments, (unsigned long long)tx.nackItems,
+              (unsigned long long)tx.retransmitted, (unsigned long long)tx.resendParity,
+              (unsigned long long)rx.assembler.resendParityRecovered, (unsigned long long)tx.recoveries, rx.latencyAvgMs,
               rx.latencyP95Ms);
         a->hangup();
         [&] { QTRY_COMPARE(b->state(), State::Idle); }();

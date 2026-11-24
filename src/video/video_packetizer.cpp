@@ -3,6 +3,7 @@
 #include "net/fec.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -31,10 +32,11 @@ void FragmentHeader::write(uint8_t* p) const
     putU32(p, frameId);
     putU16(p + 4, index);
     putU16(p + 6, count);
-    putU64(p + 8, uint64_t(captureUs));
+    const bool group = isResendParity();
+    putU64(p + 8, group ? groupMask : uint64_t(captureUs));
     p[16] = flags;
     p[17] = codec;
-    putU16(p + 18, width);
+    putU16(p + 18, group ? groupBase : width);
     putU16(p + 20, height);
     p[22] = fecParity;
     p[23] = fecBlock;
@@ -59,10 +61,19 @@ std::optional<FragmentHeader> FragmentHeader::read(const uint8_t* p, size_t len)
     h.encodeDelay10Us = getU16(p + 24);
     h.refBack = p[26];
     if (h.count == 0) return std::nullopt;
-    if (h.fecParity == 0) {
+    if (h.fecParity && (h.fecBlock == 0 || int(h.fecBlock) + int(h.fecParity) > net::fec::kMaxShards))
+        return std::nullopt;
+    if (h.isResendParity()) {
+        h.groupMask = uint64_t(h.captureUs);
+        h.groupBase = h.width;
+        h.captureUs = 0;
+        h.width = 0;
+        const int m = h.groupParity(), k = std::popcount(h.groupMask);
+        if (m == 0 || h.groupParityIndex() >= m || k == 0 || k + m > net::fec::kMaxShards) return std::nullopt;
+        if (int(h.groupBase) + 63 - std::countl_zero(h.groupMask) >= int(h.count)) return std::nullopt;
+    } else if (h.fecParity == 0) {
         if (h.index >= h.count) return std::nullopt;
     } else {
-        if (h.fecBlock == 0 || int(h.fecBlock) + int(h.fecParity) > net::fec::kMaxShards) return std::nullopt;
         if (int(h.index) >= int(h.count) + h.blocks() * int(h.fecParity)) return std::nullopt;
     }
     return h;
@@ -151,17 +162,82 @@ size_t packetizeFrame(uint32_t frameId, int64_t captureUs, bool keyframe, uint8_
     return count;
 }
 
+int resendParityCount(int k)
+{
+    return std::min(k, 2);
+}
+
+std::vector<std::vector<uint8_t>> resendParity(const std::vector<const std::vector<uint8_t>*>& fragments)
+{
+    struct Frag {
+        FragmentHeader h;
+        const uint8_t* data;
+        size_t len;
+    };
+    std::vector<Frag> frags;
+    for (const auto* f : fragments) {
+        auto h = FragmentHeader::read(f->data(), f->size());
+        if (!h || h->isParity() || (!frags.empty() && h->frameId != frags.front().h.frameId)) continue;
+        frags.push_back({*h, f->data() + FragmentHeader::kSize, f->size() - FragmentHeader::kSize});
+    }
+    std::sort(frags.begin(), frags.end(), [](const Frag& a, const Frag& b) { return a.h.index < b.h.index; });
+    frags.erase(std::unique(frags.begin(), frags.end(), [](const Frag& a, const Frag& b) { return a.h.index == b.h.index; }),
+                frags.end());
+
+    std::vector<std::vector<uint8_t>> out;
+    std::vector<uint8_t> symbols;
+    std::vector<std::vector<uint8_t>> parity;
+    for (size_t g = 0; g < frags.size();) {
+        // One group: indices base .. base + 63.
+        const uint16_t base = frags[g].h.index;
+        size_t end = g, maxLen = 0;
+        uint64_t mask = 0;
+        while (end < frags.size() && frags[end].h.index - base < 64) {
+            mask |= uint64_t(1) << (frags[end].h.index - base);
+            maxLen = std::max(maxLen, frags[end].len);
+            ++end;
+        }
+        const int k = int(end - g), m = resendParityCount(k);
+        const size_t symLen = kLenPrefix + maxLen;
+        symbols.assign(size_t(k) * symLen, 0);
+        std::vector<const uint8_t*> ptrs;
+        for (size_t i = g; i < end; ++i) {
+            uint8_t* s = symbols.data() + (i - g) * symLen;
+            putU16(s, uint16_t(frags[i].len));
+            std::memcpy(s + kLenPrefix, frags[i].data, frags[i].len);
+            ptrs.push_back(s);
+        }
+        net::fec::encode(ptrs, symLen, m, parity);
+        FragmentHeader h = frags[g].h;
+        h.flags |= FragmentHeader::kRetransmit | FragmentHeader::kResendParity;
+        h.groupBase = base;
+        h.groupMask = mask;
+        for (int j = 0; j < m; ++j) {
+            h.index = uint16_t(m << 8 | j);
+            auto& pkt = out.emplace_back(FragmentHeader::kSize + symLen);
+            h.write(pkt.data());
+            std::memcpy(pkt.data() + FragmentHeader::kSize, parity[size_t(j)].data(), symLen);
+        }
+        g = end;
+    }
+    return out;
+}
+
 // ------------------------------------------------------------ FrameAssembler
 
 void FrameAssembler::insert(const FragmentHeader& h, const uint8_t* data, size_t len, int64_t arrivalUs, bool rebuilt)
 {
     if (!rebuilt) ++st_.fragments;
     if (h.flags & FragmentHeader::kRetransmit) ++st_.retransmitsReceived;
-    if (h.isParity()) ++st_.parityReceived;
+    if (h.isResendParity()) ++st_.resendParityReceived;
+    else if (h.isParity()) ++st_.parityReceived;
     if ((haveNext_ || haveFloor_) && int32_t(h.frameId - nextId_) < 0) {
         ++st_.lateFragments;
         return;
     }
+    // Resend parity only repairs a frame that is partly here (and its
+    // header lacks the capture time).
+    if (h.isResendParity() && !partial_.count(h.frameId)) return;
     if (!haveHighest_ || int32_t(h.frameId - highestId_) > 0) {
         highestId_ = h.frameId;
         haveHighest_ = true;
@@ -198,7 +274,9 @@ void FrameAssembler::insert(const FragmentHeader& h, const uint8_t* data, size_t
     p.lastArrivalUs = arrivalUs;
 
     int block = -1;
-    if (h.isParity()) {
+    if (h.isResendParity()) {
+        insertResendParity(p, h, data, len);
+    } else if (h.isParity()) {
         const size_t pi = size_t(h.index - h.count);
         if (!p.parity[pi].empty() || len <= kLenPrefix) return;
         if (p.symbolLen == 0) p.symbolLen = len;
@@ -224,6 +302,7 @@ void FrameAssembler::insert(const FragmentHeader& h, const uint8_t* data, size_t
         if (h.fecParity) block = h.index / h.fecBlock;
     }
     if (block >= 0 && p.received < h.count) tryRecover(p, block);
+    if (!h.isResendParity() && !p.groups.empty() && p.received < h.count) tryRecoverGroups(p);
 
     if (p.received == p.first.count) {
         Partial done = std::move(p);
@@ -273,6 +352,72 @@ void FrameAssembler::tryRecover(Partial& p, int block)
     }
     if (!p.recovered) ++st_.fecRecoveredFrames;
     p.recovered = true;
+}
+
+void FrameAssembler::insertResendParity(Partial& p, const FragmentHeader& h, const uint8_t* data, size_t len)
+{
+    const int m = h.groupParity();
+    auto g = std::find_if(p.groups.begin(), p.groups.end(), [&](const ResendGroup& x) {
+        return x.base == h.groupBase && x.mask == h.groupMask && x.parityCount == m;
+    });
+    if (g == p.groups.end()) {
+        if (len <= kLenPrefix) return;
+        constexpr size_t kMaxGroups = 32;
+        if (p.groups.size() >= kMaxGroups) p.groups.erase(p.groups.begin());
+        g = p.groups.insert(p.groups.end(), ResendGroup{h.groupBase, h.groupMask, m, len, {}});
+        g->parity.resize(size_t(m));
+    }
+    if (len != g->symbolLen) {
+        ++st_.malformed;
+        return;
+    }
+    auto& slot = g->parity[size_t(h.groupParityIndex())];
+    if (!slot.empty()) return;
+    slot.assign(data, data + len);
+    tryRecoverGroups(p);
+}
+
+void FrameAssembler::tryRecoverGroups(Partial& p)
+{
+    for (const ResendGroup& g : p.groups) {
+        std::vector<int> idx;
+        for (uint64_t bits = g.mask; bits; bits &= bits - 1) idx.push_back(g.base + std::countr_zero(bits));
+        const int k = int(idx.size()), m = g.parityCount;
+        int haveData = 0, haveParity = 0;
+        for (int i : idx) haveData += !p.chunks[size_t(i)].empty();
+        if (haveData == k) continue;
+        for (const auto& par : g.parity) haveParity += !par.empty();
+        if (haveData + haveParity < k) continue;
+
+        const size_t L = g.symbolLen;
+        std::vector<std::vector<uint8_t>> shards(size_t(k + m));
+        bool ok = true;
+        for (int s = 0; s < k && ok; ++s) {
+            const auto& c = p.chunks[size_t(idx[size_t(s)])];
+            if (c.empty()) continue;
+            if (c.size() + kLenPrefix > L) ok = false; // not the group the sender coded
+            shards[size_t(s)].assign(L, 0);
+            putU16(shards[size_t(s)].data(), uint16_t(c.size()));
+            std::memcpy(shards[size_t(s)].data() + kLenPrefix, c.data(), std::min(c.size(), L - kLenPrefix));
+        }
+        if (!ok) continue;
+        for (int j = 0; j < m; ++j) shards[size_t(k + j)] = g.parity[size_t(j)];
+        if (!net::fec::decode(k, m, L, shards)) continue;
+        for (int s = 0; s < k; ++s) {
+            auto& c = p.chunks[size_t(idx[size_t(s)])];
+            if (!c.empty()) continue;
+            const auto& sh = shards[size_t(s)];
+            const size_t n = getU16(sh.data());
+            if (n == 0 || n + kLenPrefix > L) {
+                ++st_.malformed;
+                return;
+            }
+            c.assign(sh.begin() + kLenPrefix, sh.begin() + long(kLenPrefix + n));
+            ++p.received;
+            ++st_.resendParityRecovered;
+        }
+        p.recovered = true;
+    }
 }
 
 void FrameAssembler::complete(uint32_t id, Partial&& p, int64_t nowUs)

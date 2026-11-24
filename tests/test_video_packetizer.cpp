@@ -3,7 +3,9 @@
 #include <QTest>
 
 #include <algorithm>
+#include <map>
 #include <random>
+#include <set>
 
 using namespace p2p::video;
 
@@ -51,6 +53,163 @@ void feed(FrameAssembler& a, const std::vector<Frag>& frags, int64_t t = 0)
 {
     for (const auto& f : frags) a.insert(f.h, f.data.data(), f.data.size(), t);
 }
+
+// NACK loop in virtual time over a Gilbert-Elliott link that also drops
+// resends: 60 fps frames of 4-12 fragments, one audio packet per 10 ms on
+// the same link, feedback lossless. Receiver timing as VideoReceiveStream.
+struct NackSim {
+    double loss = 0.05, burst = 4;
+    int64_t owdUs = 10'000;
+    bool protect = false; // resend parity (resendParity())
+    uint32_t seed = 1;
+    int frames = 2400;
+
+    struct Result {
+        uint64_t frames = 0, lost = 0, repaired = 0, secondRound = 0;
+        uint64_t dataPkts = 0, resentPkts = 0, resendParityPkts = 0, corrupt = 0;
+        double repairedMeanMs = 0, repairedP95Ms = 0;
+    };
+
+    Result run() const
+    {
+        std::mt19937 rng(seed);
+        auto u = [&] { return double(rng()) / 4294967296.0; }; // same numbers with any standard library
+        bool bad = false;
+        auto drop = [&] {
+            const double toGood = 1.0 / burst, toBad = toGood * loss / (1.0 - loss);
+            bad = bad ? u() >= toGood : u() < toBad;
+            return bad;
+        };
+        using Pkt = std::vector<uint8_t>;
+        struct Ev {
+            int kind; // 0 deliver to receiver, 1 NACKs at sender, 2 frame, 3 audio, 4 receiver tick, 5 key request
+            Pkt pkt;
+            std::vector<NackItem> nacks;
+        };
+        std::multimap<int64_t, Ev> q;
+        Result r;
+        auto send = [&](int64_t t, const uint8_t* p, size_t n) {
+            if (!drop()) q.emplace(t + owdUs, Ev{0, Pkt(p, p + n), {}});
+        };
+        std::map<uint32_t, std::vector<Pkt>> history;
+        std::map<uint32_t, int64_t> sentAt;
+        std::map<uint32_t, size_t> sizes;
+        std::map<std::pair<uint32_t, uint16_t>, int> asked;
+        std::set<uint32_t> repaired, second;
+        std::vector<double> repairedMs;
+        FrameAssembler a;
+        bool wantKey = false;
+        int64_t keyAskedUs = -1'000'000;
+        uint32_t nextId = 0;
+        const int64_t rtt = 2 * owdUs;
+        FrameAssembler::NackPolicy pol;
+        pol.retryUs = std::max<int64_t>(3'000, rtt * 3 / 2 + 2'000);
+        const int64_t grace = std::clamp<int64_t>(pol.reorderUs + 3 * pol.retryUs + rtt / 2, 20'000, 300'000);
+        pol.maxTries = std::max(3, int((grace - pol.reorderUs) / pol.retryUs));
+        a.setReorderGraceUs(grace);
+
+        for (int i = 0; i < frames; ++i) q.emplace(int64_t(i) * 16'667, Ev{2, {}, {}});
+        const int64_t end = int64_t(frames) * 16'667 + 500'000;
+        for (int64_t t = 0; t < end; t += 10'000) q.emplace(t + 3'000, Ev{3, {}, {}});
+        for (int64_t t = 0; t < end; t += 2'000) q.emplace(t + 1'000, Ev{4, {}, {}});
+
+        while (!q.empty()) {
+            auto node = q.extract(q.begin());
+            const int64_t t = node.key();
+            Ev& e = node.mapped();
+            switch (e.kind) {
+            case 0: {
+                auto h = FragmentHeader::read(e.pkt.data(), e.pkt.size());
+                if (h) a.insert(*h, e.pkt.data() + FragmentHeader::kSize, e.pkt.size() - FragmentHeader::kSize, t);
+                break;
+            }
+            case 1: {
+                std::map<uint32_t, std::vector<const Pkt*>> byFrame;
+                for (const auto& n : e.nacks) {
+                    auto it = history.find(n.frameId);
+                    if (it == history.end()) continue;
+                    for (size_t k = 0; k < it->second.size(); ++k)
+                        if (n.index == NackItem::kWholeFrame || n.index == k) byFrame[n.frameId].push_back(&it->second[k]);
+                }
+                for (const auto& [id, frags] : byFrame) {
+                    for (const Pkt* f : frags) {
+                        Pkt b = *f;
+                        b[16] |= FragmentHeader::kRetransmit;
+                        send(t, b.data(), b.size());
+                        ++r.resentPkts;
+                    }
+                    if (protect)
+                        for (const auto& p : resendParity(frags)) {
+                            send(t, p.data(), p.size());
+                            ++r.resendParityPkts;
+                        }
+                }
+                break;
+            }
+            case 2: {
+                const uint32_t id = nextId++;
+                const size_t size = 250 * (4 + rng() % 9) - rng() % 200;
+                const auto data = payload(size, uint8_t(id));
+                PacketizeOptions opt;
+                const bool key = id == 0 || wantKey;
+                wantKey = false;
+                auto& hist = history[id];
+                sentAt[id] = t;
+                sizes[id] = size;
+                int64_t ts = t;
+                packetizeFrame(
+                    id, t, key, 1, data.data(), data.size(), 300, // small fragments: the loss pattern is what matters
+                    [&](const uint8_t* p, size_t n) {
+                        hist.emplace_back(p, p + n);
+                        send(ts, p, n);
+                        ts += 100; // ~1 ms frame spread
+                        ++r.dataPkts;
+                    },
+                    opt);
+                history.erase(history.begin(), history.lower_bound(id > 60 ? id - 60 : 0));
+                break;
+            }
+            case 3: {
+                uint8_t audio[100] = {};
+                drop(); // shares the link's loss state
+                (void)audio;
+                break;
+            }
+            case 4: {
+                for (const auto& n : a.collectNacks(t, pol)) {
+                    e.nacks.push_back(n);
+                    repaired.insert(n.frameId);
+                    if (++asked[{n.frameId, n.index}] >= 2) second.insert(n.frameId);
+                }
+                if (!e.nacks.empty()) q.emplace(t + owdUs, Ev{1, {}, std::move(e.nacks)});
+                for (const auto& f : a.poll(t)) {
+                    ++r.frames;
+                    if (f.data != payload(sizes[f.id], uint8_t(f.id))) ++r.corrupt;
+                    if (repaired.count(f.id)) repairedMs.push_back(double(t - sentAt[f.id]) / 1000.0);
+                }
+                // Keyframe on loss (the request repeats: the keyframe may be lost too).
+                if (a.needKeyframe() && t - keyAskedUs >= rtt + 20'000) {
+                    keyAskedUs = t;
+                    q.emplace(t + owdUs, Ev{5, {}, {}});
+                }
+                break;
+            }
+            case 5: wantKey = true; break;
+            }
+        }
+        r.lost = a.stats().framesLost;
+        r.repaired = repaired.size();
+        r.secondRound = second.size();
+        if (!repairedMs.empty()) {
+            std::sort(repairedMs.begin(), repairedMs.end());
+            double sum = 0;
+            for (double v : repairedMs) sum += v;
+            r.repairedMeanMs = sum / double(repairedMs.size());
+            r.repairedP95Ms = repairedMs[size_t(double(repairedMs.size() - 1) * 0.95)];
+        }
+        return r;
+    }
+};
 } // namespace
 
 class TestVideoPacketizer : public QObject {
@@ -330,6 +489,175 @@ private slots:
         QCOMPARE(out.size(), size_t(2));
         QCOMPARE(out[0].id, 2u);
         QCOMPARE(out[1].id, 3u);
+    }
+
+    void resendParityRepairsLostResends()
+    {
+        const auto data = payload(9000, 5);
+        std::vector<std::vector<uint8_t>> sent;
+        packetizeFrame(7, 7000, true, 1, data.data(), data.size(), 1400,
+                       [&](const uint8_t* p, size_t n) { sent.emplace_back(p, p + n); });
+        QCOMPARE(sent.size(), size_t(7));
+        auto insert = [](FrameAssembler& a, const std::vector<uint8_t>& p) {
+            auto h = FragmentHeader::read(p.data(), p.size());
+            QVERIFY(h);
+            a.insert(*h, p.data() + FragmentHeader::kSize, p.size() - FragmentHeader::kSize, 0);
+        };
+        // 1, 3 and 4 lost; their resends get 2 parity.
+        const std::vector<const std::vector<uint8_t>*> nacked = {&sent[4], &sent[1], &sent[3]};
+        const auto par = resendParity(nacked);
+        QCOMPARE(par.size(), size_t(resendParityCount(3)));
+        QCOMPARE(par.size(), size_t(2));
+        for (const auto& p : par) {
+            auto h = FragmentHeader::read(p.data(), p.size());
+            QVERIFY(h);
+            QVERIFY(h->isParity() && h->isResendParity());
+            QVERIFY(h->flags & FragmentHeader::kRetransmit);
+            QVERIFY(h->flags & FragmentHeader::kKeyframe);
+            QCOMPARE(h->frameId, 7u);
+            QCOMPARE(h->groupBase, uint16_t(1));
+            QCOMPARE(h->groupMask, uint64_t(0b1101));
+            QCOMPARE(h->groupParity(), 2);
+        }
+        for (int drop : {0, 1}) {
+            FrameAssembler a;
+            for (int i : {0, 2, 5, 6}) insert(a, sent[size_t(i)]);
+            // Resend parity for a frame we know nothing of is ignored.
+            FrameAssembler empty;
+            insert(empty, par[0]);
+            QCOMPARE(empty.stats().resendParityReceived, 1u);
+            QVERIFY(empty.poll(0).empty());
+            // Only resend 3 arrives (drop 0), or nothing but the parity (drop 1).
+            if (drop == 0) {
+                auto r = sent[3];
+                r[16] |= FragmentHeader::kRetransmit;
+                insert(a, r);
+            }
+            insert(a, par[0]);
+            if (drop == 1) QVERIFY(a.poll(0).empty()); // 3 missing, 1 parity
+            insert(a, par[1]);
+            auto out = a.poll(0);
+            if (drop == 1) {
+                QVERIFY(out.empty()); // 3 missing, 2 parity: still needs a NACK
+                continue;
+            }
+            QCOMPARE(out.size(), size_t(1));
+            QVERIFY(out[0].data == data);
+            QVERIFY(out[0].recovered);
+            QCOMPARE(out[0].captureUs, int64_t(7000));
+            QCOMPARE(a.stats().resendParityRecovered, 2u);
+        }
+        // Parity first, data after: the last resend completes the group.
+        FrameAssembler a;
+        for (int i : {0, 2, 5, 6}) insert(a, sent[size_t(i)]);
+        insert(a, par[1]);
+        insert(a, par[0]);
+        QVERIFY(a.poll(0).empty());
+        insert(a, sent[4]);
+        auto out = a.poll(0);
+        QCOMPARE(out.size(), size_t(1));
+        QVERIFY(out[0].data == data);
+    }
+
+    void resendParityGroupsSpanUnder64()
+    {
+        const auto data = payload(100 * 200, 9);
+        std::vector<std::vector<uint8_t>> sent;
+        packetizeFrame(3, 0, false, 1, data.data(), data.size(), 230,
+                       [&](const uint8_t* p, size_t n) { sent.emplace_back(p, p + n); });
+        QCOMPARE(sent.size(), size_t(100));
+        std::vector<const std::vector<uint8_t>*> nacked;
+        for (int i : {2, 40, 65, 66, 99}) nacked.push_back(&sent[size_t(i)]);
+        const auto par = resendParity(nacked);
+        // Groups {2, 40, 65} and {66, 99}.
+        QCOMPARE(par.size(), size_t(4));
+        auto h0 = FragmentHeader::read(par[0].data(), par[0].size());
+        auto h2 = FragmentHeader::read(par[2].data(), par[2].size());
+        QVERIFY(h0 && h2);
+        QCOMPARE(h0->groupBase, uint16_t(2));
+        QCOMPARE(h0->groupMask, (uint64_t(1) << 0) | (uint64_t(1) << 38) | (uint64_t(1) << 63));
+        QCOMPARE(h2->groupBase, uint16_t(66));
+        QCOMPARE(h2->groupMask, uint64_t(1) | (uint64_t(1) << 33));
+        // Lose 40 and 65 (group 1) and 99 (group 2): parity alone rebuilds them.
+        FrameAssembler a;
+        for (size_t i = 0; i < sent.size(); ++i) {
+            if (i == 40 || i == 65 || i == 99) continue;
+            auto h = FragmentHeader::read(sent[i].data(), sent[i].size());
+            a.insert(*h, sent[i].data() + FragmentHeader::kSize, sent[i].size() - FragmentHeader::kSize, 0);
+        }
+        for (const auto& p : par) {
+            auto h = FragmentHeader::read(p.data(), p.size());
+            a.insert(*h, p.data() + FragmentHeader::kSize, p.size() - FragmentHeader::kSize, 0);
+        }
+        // (A P frame with no released reference: complete, not released.)
+        QCOMPARE(a.stats().resendParityRecovered, 3u);
+        QCOMPARE(a.stats().framesComplete, 1u);
+
+        // A group naming indices past the frame is rejected.
+        auto bad = par[2];
+        bad[18] = 0;
+        bad[19] = 80; // base 80 + bit 33 > 99
+        QVERIFY(!FragmentHeader::read(bad.data(), bad.size()));
+    }
+
+    void protectedResendsUnderBurstLoss()
+    {
+        // GE bursts that also take resends: how many repaired frames need a
+        // second NACK round, and what the resend parity costs.
+        struct Case {
+            const char* name;
+            double loss, burst;
+            int64_t owdUs;
+        };
+        const Case cases[] = {{"5% b4 rtt20", 0.05, 4, 10'000}, {"5% b2 rtt20", 0.05, 2, 10'000},
+                              {"2% b3 rtt2", 0.02, 3, 1'000}, {"10% b4 rtt40", 0.10, 4, 20'000}};
+        uint64_t lost[2] = {}, second[2] = {};
+        for (const auto& c : cases) {
+            uint64_t caseSecond[2] = {};
+            for (bool protect : {false, true}) {
+                NackSim::Result sum;
+                double mean = 0, p95 = 0;
+                const int seeds = 4;
+                for (int s = 1; s <= seeds; ++s) {
+                    NackSim sim;
+                    sim.loss = c.loss;
+                    sim.burst = c.burst;
+                    sim.owdUs = c.owdUs;
+                    sim.protect = protect;
+                    sim.seed = uint32_t(s);
+                    const auto r = sim.run();
+                    sum.frames += r.frames;
+                    sum.lost += r.lost;
+                    sum.repaired += r.repaired;
+                    sum.secondRound += r.secondRound;
+                    sum.dataPkts += r.dataPkts;
+                    sum.resentPkts += r.resentPkts;
+                    sum.resendParityPkts += r.resendParityPkts;
+                    sum.corrupt += r.corrupt;
+                    mean += r.repairedMeanMs / seeds;
+                    p95 += r.repairedP95Ms / seeds;
+                }
+                qInfo("%-13s %s: frames %llu (corrupt %llu) lost %llu repaired %llu second-round %llu (%.1f%%), "
+                      "resent %.2f%% + parity %.2f%% of data, repaired latency mean %.1f p95 %.1f ms",
+                      c.name, protect ? "protected" : "plain    ", (unsigned long long)sum.frames, (unsigned long long)sum.corrupt,
+                      (unsigned long long)sum.lost, (unsigned long long)sum.repaired,
+                      (unsigned long long)sum.secondRound, 100.0 * double(sum.secondRound) / double(sum.repaired),
+                      100.0 * double(sum.resentPkts) / double(sum.dataPkts),
+                      100.0 * double(sum.resendParityPkts) / double(sum.dataPkts), mean, p95);
+                QCOMPARE(sum.corrupt, 0u);
+                // Resend parity costs at most as much as the resends.
+                QVERIFY(sum.resendParityPkts <= sum.resentPkts);
+                QCOMPARE(sum.resendParityPkts == 0, !protect);
+                caseSecond[protect] = sum.secondRound;
+                lost[protect] += sum.lost;
+                second[protect] += sum.secondRound;
+            }
+            // Measured: 104 -> 66, 164 -> 55, 103 -> 53, 314 -> 192.
+            QVERIFY2(caseSecond[1] * 10 <= caseSecond[0] * 8,
+                     qPrintable(QString("%1: %2 -> %3").arg(c.name).arg(caseSecond[0]).arg(caseSecond[1])));
+        }
+        QVERIFY(second[1] * 10 <= second[0] * 6); // 685 -> 366
+        QVERIFY(lost[1] <= lost[0]);              // 7 -> 1
     }
 
     void frameIdWrapAround()

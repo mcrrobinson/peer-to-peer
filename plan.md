@@ -60,7 +60,7 @@ Other flags: `--cc on|off`, `--min-video-bitrate`, `--fec auto|off|<pct>`, `--no
   (`QQuickRhiItem`, NV12 shader in `shaders/`), `main.cpp` CLI. UI in `qml/Main.qml`.
 
 Video fragment header (24 B, inside the encrypted payload): frame id, index, data-fragment count,
-capture µs, flags (key / test-pattern / retransmit), codec, display w/h (Mesa pads 1080→1088 with
+capture µs, flags (key / test-pattern / retransmit / window parity / resend parity), codec, display w/h (Mesa pads 1080→1088 with
 no conformance window, so the receiver crops), FEC parity-per-block, FEC block size. Video
 feedback kinds: PLI, NACK (frame id + index, 0xffff = whole frame). Transport feedback (wire type 3):
 report µs, base pn, count, u16 per packet {received, ECN, arrival offset in 64 µs units}.
@@ -93,6 +93,20 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       PLI only when unrecoverable (also delayed at call start), burst-loss sim, netem script, Opus
       DRED. Results (720p30, loopback): 5% random loss → 0 frames lost with NACK; FEC-only 3% →
       0 lost; 5% bursts with defaults → 0–1 lost.
+      Resend parity (2026-11-24, wire break: flag 16): a NACK's resends of one frame go out with
+      min(k, 2) RS parity over just those fragments (group = base index + 64-bit mask in the
+      header's capture-time/width fields), so a burst that also takes some resends costs no
+      further RTT; a lone resend is sent twice. Skipped while the controller paces (recent
+      congestion: extra bytes would feed the loss). Assembler keeps the groups per partial frame,
+      ignores parity for frames it has nothing of. Sim (`protectedResendsUnderBurstLoss`: GE link
+      that also drops resends + 10 ms audio, virtual time, 4 seeds × 40 s, frames needing a 2nd
+      NACK round, plain → protected): 5% b4 RTT 20 104 → 66, 5% b2 164 → 55, 2% b3 RTT 2
+      103 → 53, 10% b4 RTT 40 314 → 192 (−47% overall); lost frames 7 → 1; repaired-frame p95
+      67.7 → 40.5 ms (b2), else −1–4 ms; cost ≈ 0.6–0.8 × resend packets (1.3–6% of data).
+      Immediate parity shares the burst with the resends (packet-count GE): m = 1 gave only
+      −15–45%, m = k −50–65% at twice the bytes. test_call A/B, 10 runs each under heavy load:
+      ~1 fragment/run rebuilt — too few resends in a 90–120-frame call to show; frames lost
+      0.1/0.3 (burst), 0.1/0.0 (nack), latency noise.
       **Open:** (a) ~~intra refresh + LTR recovery need a native VA-API HEVC encoder~~ done in
       phase 9 (reference selection; intra refresh only if needed); (b) user to pick the audio
       default after a listening test: LBRR (default) vs DRED (`--audio-fec dred`; at 48 kbps /

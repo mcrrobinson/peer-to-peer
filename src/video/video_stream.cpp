@@ -114,9 +114,15 @@ void VideoSendStream::onFeedback(const uint8_t* d, size_t n)
         return;
     }
     case VideoFeedback::Nack: {
-        uint64_t items = 0, sent = 0, missed = 0;
+        uint64_t items = 0, sent = 0, missed = 0, parity = 0;
         {
             std::lock_guard l(historyMutex_);
+            // What this NACK resends, per frame, for resend parity.
+            std::vector<std::pair<uint32_t, std::vector<const std::vector<uint8_t>*>>> groups;
+            auto group = [&](uint32_t frame) -> auto& {
+                if (groups.empty() || groups.back().first != frame) groups.emplace_back(frame, std::vector<const std::vector<uint8_t>*>{});
+                return groups.back().second;
+            };
             for (size_t off = 1; off + kNackEntry <= n; off += kNackEntry) {
                 const uint32_t id = getU32(d + off);
                 const uint16_t index = getU16(d + off + 4);
@@ -137,20 +143,35 @@ void VideoSendStream::onFeedback(const uint8_t* d, size_t n)
                     continue;
                 }
                 if (index == NackItem::kWholeFrame) {
-                    for (const auto& frag : it->fragments) resend(frag);
+                    for (const auto& frag : it->fragments) {
+                        resend(frag);
+                        group(id).push_back(&frag);
+                    }
                     sent += it->fragments.size();
                 } else if (index < it->fragments.size()) {
                     resend(it->fragments[index]);
+                    group(id).push_back(&it->fragments[index]);
                     ++sent;
                 } else {
                     ++missed;
                 }
             }
+            // Resend parity: a loss burst that takes some of the resends
+            // then costs no further round trip. Not while the controller
+            // paces (recent congestion): there the extra bytes would add to
+            // the loss they are meant to repair.
+            if (transport_.ccStats().pacingBps <= 0)
+                for (const auto& [frame, frags] : groups)
+                    for (const auto& pkt : resendParity(frags)) {
+                        transport_.sendPaced(net::wire::kMedia, streamId_, pkt.data(), pkt.size());
+                        ++parity;
+                    }
         }
         std::lock_guard l(statsMutex_);
         st_.nackItems += items;
         st_.retransmitted += sent;
         st_.retransmitMisses += missed;
+        st_.resendParity += parity;
         return;
     }
     }

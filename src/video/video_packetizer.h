@@ -34,6 +34,14 @@ namespace p2p::video {
 // the symbols [u16 data length | data zero-padded], so a rebuilt fragment
 // knows its own length.
 //
+// Resend parity (kResendParity, with kRetransmit): Reed-Solomon parity
+// over the group of data fragments one NACK asked for, so a loss burst
+// that takes some of the resends doesn't cost another round trip. Same
+// header as the frame's fragments except: index = parity count << 8 |
+// parity number, and the 8 capture-time bytes + the width field carry the
+// group (bitmap of data indices base .. base + 63, and base). Symbols as
+// for FEC parity, [u16 length | data zero-padded].
+//
 // The whole frame is sent as one burst (no pacing on a LAN).
 struct FragmentHeader {
     static constexpr size_t kSize = 27;
@@ -42,7 +50,8 @@ struct FragmentHeader {
     // kRetransmit: a resend in answer to a NACK.
     // kWindowParity: a sliding-window FEC packet (window_fec.h), not part of
     // any frame's fragments.
-    enum Flags : uint8_t { kKeyframe = 1, kTestPattern = 2, kRetransmit = 4, kWindowParity = 8 };
+    // kResendParity: parity over a group of resends (above).
+    enum Flags : uint8_t { kKeyframe = 1, kTestPattern = 2, kRetransmit = 4, kWindowParity = 8, kResendParity = 16 };
 
     uint32_t frameId = 0;
     uint16_t index = 0;
@@ -57,8 +66,15 @@ struct FragmentHeader {
     // breakdown); saturates at 0xffff.
     uint16_t encodeDelay10Us = 0;
     uint8_t refBack = 0;
+    // kResendParity only (in place of captureUs / width on the wire).
+    uint16_t groupBase = 0;
+    uint64_t groupMask = 0;
 
-    bool isParity() const { return index >= count; }
+    bool isResendParity() const { return flags & kResendParity; }
+    // Any parity: frame FEC or resend parity (not a data fragment).
+    bool isParity() const { return index >= count || isResendParity(); }
+    int groupParity() const { return index >> 8; }
+    int groupParityIndex() const { return index & 0xff; }
     int blocks() const { return fecParity ? (count + fecBlock - 1) / fecBlock : 0; }
     void write(uint8_t* p) const;
     static std::optional<FragmentHeader> read(const uint8_t* p, size_t len);
@@ -92,6 +108,15 @@ size_t packetizeFrame(uint32_t frameId, int64_t captureUs, bool keyframe, uint8_
                       size_t size, size_t maxPayload,
                       const std::function<void(const uint8_t* payload, size_t len)>& sendFragment,
                       const PacketizeOptions& opt = {});
+
+// Resend parity for data fragments of one frame being resent together
+// (full payloads as first sent, header included): split into groups that
+// each span < 64 indices, with resendParityCount() parity each.
+std::vector<std::vector<uint8_t>> resendParity(const std::vector<const std::vector<uint8_t>*>& fragments);
+// Parity per group of |k| resends: enough that a typical loss burst
+// (~2-4 packets) taking part of the group is repaired without another
+// round trip; a lone resend is simply sent twice.
+int resendParityCount(int k);
 
 struct AssembledFrame {
     uint32_t id = 0;
@@ -138,6 +163,7 @@ public:
         uint64_t framesLost = 0, framesSkipped = 0, lateFragments = 0, malformed = 0;
         uint64_t parityReceived = 0, fecRecoveredFragments = 0, fecRecoveredFrames = 0;
         uint64_t retransmitsReceived = 0, retransmitsUseful = 0, nacked = 0;
+        uint64_t resendParityReceived = 0, resendParityRecovered = 0; // fragments rebuilt from resend parity
         uint64_t highestPacketCount = 0; // data + parity fragments expected, for loss stats
     };
     struct NackPolicy {
@@ -169,8 +195,15 @@ private:
         int tries = 0;
         int64_t lastUs = 0;
     };
+    struct ResendGroup {
+        uint16_t base = 0;
+        uint64_t mask = 0;
+        int parityCount = 0;
+        size_t symbolLen = 0;
+        std::vector<std::vector<uint8_t>> parity;
+    };
     struct Partial {
-        FragmentHeader first; // header of the first fragment seen
+        FragmentHeader first; // header of the first data / FEC fragment seen
         uint16_t received = 0;
         int64_t firstArrivalUs = 0;
         int64_t lastArrivalUs = 0;
@@ -179,7 +212,10 @@ private:
         std::vector<std::vector<uint8_t>> chunks;
         std::vector<std::vector<uint8_t>> parity;
         std::vector<Retry> retries;
+        std::vector<ResendGroup> groups;
     };
+    void insertResendParity(Partial& p, const FragmentHeader& h, const uint8_t* data, size_t len);
+    void tryRecoverGroups(Partial& p);
     struct MissingFrame {
         int64_t sinceUs = 0;
         Retry retry;
