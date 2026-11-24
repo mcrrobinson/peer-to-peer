@@ -103,6 +103,7 @@ struct LinkSim {
             ccEvents = ev;
             sel->onCongestion(now);
         }
+        sel->onQueueDelay(st.queueDelayUs, now);
         sel->update(avail / 1000.0, now);
         const auto& r = sel->rung();
         sumRung += r.kbps;
@@ -515,17 +516,17 @@ private slots:
         auto feed = [&](double kbps, int64_t forUs) {
             for (int64_t end = t + forUs; t < end; t += 33'000) s.update(kbps, t);
         };
-        feed(1000, 1'000'000);
+        feed(1000, 100'000);
         QCOMPARE(s.rung().kbps, 960);
-        QCOMPARE(s.fillKbps(), 0.0);   // too soon after the switch
-        feed(1000, 1'100'000);
+        // Filling starts right after the switch.
+        feed(1000, 100'000);
         QCOMPARE(s.fillKbps(), 1.1 * 1372); // probing the next rung with 10% headroom
         QCOMPARE(s.fillProbes(), 1u);
         // The budget never covers the probe: after 8 s it failed, and 1372
         // is held for 10 s (no fill meanwhile).
-        feed(1200, 7'000'000);
+        feed(1200, 7'500'000);
         QVERIFY(s.fillKbps() > 0);
-        feed(1200, 1'000'000);
+        feed(1200, 500'000);
         QCOMPARE(s.failedFillProbes(), 1u);
         QCOMPARE(s.fillKbps(), 0.0);
         QCOMPARE(s.rung().kbps, 960);
@@ -537,9 +538,9 @@ private slots:
         QVERIFY(s.fillKbps() > 0);
         feed(1600, 1'500'000);
         QCOMPARE(s.rung().kbps, 1372);
-        QCOMPARE(s.fillKbps(), 0.0);
-        // Next probe (1960) ends with a congestion signal: held for 10 s.
-        feed(1600, 2'100'000);
+        // Next probe (1960) starts right away and ends with a congestion
+        // signal: held for 10 s.
+        feed(1600, 100'000);
         QCOMPARE(s.fillKbps(), 1.1 * 1960);
         s.onCongestion(t);
         QCOMPARE(s.fillKbps(), 0.0);
@@ -552,7 +553,67 @@ private slots:
         feed(1300, 33'000);
         QCOMPARE(s.fillKbps(), 0.0);
         QCOMPARE(s.failedFillProbes(), 3u);
+        // So does a queue building up (after a 20 s hold: the backoff doubled).
+        feed(1600, 20'100'000);
+        QVERIFY(s.fillKbps() > 0);
+        s.onQueueDelay(4'000, t);
+        QVERIFY(s.fillKbps() > 0);
+        s.onQueueDelay(6'000, t);
+        QCOMPARE(s.fillKbps(), 0.0);
+        QCOMPARE(s.failedFillProbes(), 4u);
         QCOMPARE(s.failedProbes(), 0u); // no step up was taken back
+    }
+
+    // Timeouts back off too: a budget that sits between the current rung
+    // and the next one is padded ever more rarely (8 s per 10, 20, 40, 80 s).
+    void selectorFillTimeoutsBackOff()
+    {
+        RungSelector s(buildLadder(4000, 300, 1280, 720, 30));
+        s.setFillProbes(true);
+        int64_t t = 1'000'000;
+        int64_t filling = 0;
+        auto feed = [&](double kbps, int64_t forUs) {
+            for (int64_t end = t + forUs; t < end; t += 33'000) {
+                s.update(kbps, t);
+                if (s.fillKbps() > 0) filling += 33'000;
+            }
+        };
+        feed(1000, 100'000);
+        QCOMPARE(s.rung().kbps, 960);
+        filling = 0;
+        feed(1200, 300'000'000);
+        QCOMPARE(s.rung().kbps, 960);
+        // 300 s: 8 + 10 + 8 + 20 + 8 + 40 + 8 + 80 + 8 + 80 + 8 + ... -> 6 probes.
+        QVERIFY2(s.failedFillProbes() <= 6, qPrintable(QString::number(s.failedFillProbes())));
+        QVERIFY2(filling < 60'000'000, qPrintable(QString::number(filling)));
+    }
+
+    // Fill probes must not slow the ladder down when capacity jumps: each
+    // rung still takes about 2 s (the review measured 34 s vs 18 s here).
+    void selectorFillStepUpPace_data()
+    {
+        QTest::addColumn<bool>("fill");
+        QTest::newRow("no fill") << false;
+        QTest::newRow("fill") << true;
+    }
+    void selectorFillStepUpPace()
+    {
+        QFETCH(bool, fill);
+        RungSelector s(buildLadder(4000, 150, 1920, 1080, 30));
+        s.setFillProbes(fill);
+        int64_t t = 1'000'000;
+        for (int64_t end = t + 5'000'000; t < end; t += 33'000) s.update(200, t);
+        QVERIFY(s.rung().kbps <= 200);
+        const int64_t start = t;
+        const uint64_t sw0 = s.switches();
+        while (s.index() > 0 && t - start < 60'000'000) {
+            s.update(10'000, t);
+            t += 33'000;
+        }
+        qInfo("bottom -> top: %.1f s, %llu switches", double(t - start) / 1e6,
+              (unsigned long long)(s.switches() - sw0));
+        QCOMPARE(s.index(), 0);
+        QVERIFY2(t - start <= int64_t(s.switches() - sw0) * 2'200'000, qPrintable(QString::number(t - start)));
     }
 
     // An encoder that undershoots its rung (VideoToolbox doesn't pad):

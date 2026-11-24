@@ -320,6 +320,7 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
             ccEvents_ = ev;
             ladder_->onCongestion(now);
         }
+        ladder_->onQueueDelay(ccStats.queueDelayUs, now);
         if (ladder_->update(budget, now)) {
             const auto& r = ladder_->rung();
             qCInfo(lcVideo).noquote() << QStringLiteral("rate ladder -> %1 kbps %2x%3 (budget %4 kbps)")

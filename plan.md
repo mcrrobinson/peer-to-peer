@@ -134,10 +134,14 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       (h) Fill probes (branch `feat/cc-encoder-model-unlock`). Theory: an encoder below its rung
       (VT never pads) keeps delivered low, the app-limited hold (target ≤ 1.6× delivered) keeps the
       budget under the 1.57× rung a step up needs, and the ladder locks. Change: with window FEC,
-      a step up needs a fill probe: ≥ 2 s after a switch and 1 s after a congestion signal, the
-      stream tops up to 1.1× the next rung (never above the budget) with extra window parity;
-      steps if the budget covers it for 2 s; a CC event or budget < rung fails it (hold 10→80 s,
-      settle 3 s), 8 s without the step holds 10 s. CC unchanged (judging app-limited by the
+      a step up needs a fill probe: right after a switch (the step still waits the usual 2 s) and
+      1 s after a congestion signal, the stream tops up to 1.1× the next rung (never above the
+      budget) with extra window parity; steps if the budget covers it for 2 s; a CC event, queue
+      > 5 ms, budget < rung or 8 s without the step fail it (hold 10→80 s doubling for all, settle
+      3 s after CC events). Review fixes: probes no longer wait 2 s after a switch (bottom → top of
+      a 1080p ladder on a 200 → 10000 kbps jump: 34.2 s → 18.4 s, same as without fill); timeouts
+      double too (a budget stuck between rungs pads ≤ 8 s per 10/20/40/80 s, not 8 per 18 s);
+      queue > 5 ms aborts (steady max queue 53 → 43.5 ms). CC unchanged (judging app-limited by the
       commanded rung would grow the target on bytes never sent; padding grows it on real ones).
       Test: `LinkSim` model encoder (rung × undershoot, 1 s RC lag, keyframe 4× P on size change,
       frame skip), 2 Mbps / 10 ms, undershoot 0.65, steady 60 s: rung 960 → 1372 (≈ 48 → 69% of
@@ -151,6 +155,8 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       56–84 ms. Plain pattern (~360 kbps) never congests, stays at 4000. **Open:** whether VT
       undershoots mid rungs with real camera content (the lock's premise) is unmeasured; the
       `rungKbps` stat only updates on an encoder re-open (stale after live same-size switches).
+      Untested end to end: `VideoSendStream`'s real padding (whole parity packets, capped at the
+      window's data packets) — `LinkSim` pads in plain bytes; motion p95 24.5–24.7 ms vs a 25 ms bound.
 - [x] **7 Screen share** — xdg-desktop-portal ScreenCast over QtDBus (monitor or window, embedded
       cursor, restore token per instance so later shares skip the picker) → PipeWire stream
       (BGRx/RGBx SHM) → swscale to NV12 BT.709 (`screen_capture_pipewire.cpp`). Second send/recv

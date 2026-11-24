@@ -44,17 +44,19 @@ public:
     // never pads): delivered then stays far below the rung, the
     // controller's app-limited hold keeps the target below what the next
     // rung needs, and the ladder never steps up. With fill probes on, a
-    // step up needs a probe first: from 2 s after the last switch (and 1 s
-    // after the last congestion signal) the stream tops what it sends up
-    // to fillKbps() (1.1x the next rung, never above the controller's
-    // budget) with parity, so the target can grow on real delivered bytes. The step happens once the budget has covered
-    // the next rung with 10% headroom for 2 s of filling. A congestion
-    // signal or a budget below the current rung fail the probe: the next
-    // rung is then held like a failed step up (10 s, doubling up to 80 s),
-    // with no keyframe or size change spent. 8 s without the step (the
-    // budget stopped short, no queue) holds it for 10 s.
+    // step up needs a probe first: right after a switch (and 1 s after the
+    // last congestion signal) the stream tops what it sends up to
+    // fillKbps() (1.1x the next rung, never above the controller's budget)
+    // with parity, so the target can grow on real delivered bytes. The
+    // step happens once the budget has covered the next rung with 10%
+    // headroom for 2 s of filling (and 2 s after the last switch, as
+    // without fill). A congestion signal, a queue above 5 ms
+    // (onQueueDelay), a budget below the current rung or 8 s without the
+    // step fail the probe: the next rung is then held like a failed step
+    // up (10 s, doubling up to 80 s), with no keyframe or size change spent.
     void setFillProbes(bool on) { fill_ = on; }
     void onCongestion(int64_t nowUs); // the controller cut its target
+    void onQueueDelay(int64_t queueDelayUs, int64_t nowUs);
     double fillKbps() const;          // 0 = no probe running
     uint64_t fillProbes() const { return fills_; }
     uint64_t failedFillProbes() const { return failedFills_; }
@@ -67,7 +69,7 @@ public:
 
 private:
     int fits(double kbps) const; // best rung with rate <= kbps (or the last)
-    void failFill(int64_t nowUs, bool congested); // congested: the probe overloaded the link
+    void failFill(int64_t nowUs);
 
     std::vector<Rung> ladder_;
     int cur_ = 0;
