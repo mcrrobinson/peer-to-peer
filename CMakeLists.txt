@@ -180,7 +180,7 @@ target_compile_options(latency_probe PRIVATE -O2) # the analysis is a brute-forc
 
 if(P2P_BUILD_TESTS)
     enable_testing()
-    foreach(t test_crypto test_negotiation test_jitter_buffer test_drift_resampler test_transport test_fec test_window_fec test_video_packetizer test_congestion test_call)
+    foreach(t test_crypto test_negotiation test_jitter_buffer test_playout_engine test_drift_resampler test_transport test_fec test_window_fec test_video_packetizer test_congestion test_call)
         qt_add_executable(${t} tests/${t}.cpp)
         target_link_libraries(${t} PRIVATE p2pcore Qt6::Test)
         add_test(NAME ${t} COMMAND ${t})

@@ -122,6 +122,16 @@ JitterBuffer::Result JitterBuffer::pull()
         pullsSinceUnderrun_ = 0;
     }
 
+    // The slot we underran on was lost (a later frame came first). Its
+    // concealment has already played during the underrun, so move on to the
+    // next slot rather than concealing it a second time, which would leave
+    // playout a frame further behind for good.
+    if (underrunPending_ && underrunSeq_ == playhead_ && !q_.count(playhead_) && q_.upper_bound(playhead_) != q_.end()) {
+        underrunPending_ = false;
+        ++playhead_;
+        ++st_.lostAfterUnderrun;
+    }
+
     if (auto it = q_.find(playhead_); it != q_.end()) {
         r.action = Action::Decode;
         r.frame = std::move(it->second);

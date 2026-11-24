@@ -86,6 +86,19 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
 ## Status
 - [x] **1 Skeleton**, **2 Signalling** — discovery, encrypted control channel, negotiation, UI.
 - [x] **3 Audio** — capture→playout hand-off ~25–35 ms on real devices.
+      Underrun-then-loss fix (2026-11-24): an underrun plays PLC and holds the playhead; if a later
+      frame then shows the awaited one was lost, the buffer concealed that slot a second time, so
+      each such loss put playout 10 ms further behind until the rate controller drained it. Now
+      the slot already concealed by the underrun is skipped (`Stats::lostAfterUnderrun`) and the
+      next frame decodes (or only the rest of a burst is concealed). Receive path factored into
+      `PlayoutEngine` (jitter buffer + decoder + drift resampler + rate controller, time passed
+      in); `AudioPipeline::process` calls it. `test_playout_engine`: virtual-time 60 s, real Opus
+      (LBRR), 10% random loss, exponential 2 ms jitter, ±20 ppm skew, 5 seeds × 2 skews + 3
+      callback phases, each against the same link without loss. Before → after: mean delay
+      42.0–45.3 → 36.9–40.4 ms (+3.5–5.8 → −0.4–+1.7 ms over lossless), p95 50–55.5 → 41–50 ms,
+      slots concealed twice 31–43 → 0 per run, PLC slots per loss 1.09–1.10 → 1.05–1.06. The
+      spec'd "delay creeps to the hard trim" did not happen: 0 trims before and after (the
+      controller drains the extra 10 ms per hit), so the trim/flush crossfade was not built.
 - [x] **4 Camera video** — 1080p60 HEVC VA-API; pattern capture→decoded 12–13 ms. Camera path
       ≈ 52 ms of which ~26 ms camera/USB and ~13.5 ms CPU MJPEG decode.
 - [~] **5 Loss resilience** — done: NACK (sender keeps 1 s history; receiver retries ×3 spaced by

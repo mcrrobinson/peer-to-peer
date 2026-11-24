@@ -102,13 +102,49 @@ private slots:
         jb.pull();
         QCOMPARE(jb.pull().action, Action::Underrun); // seq 1 awaited...
         jb.insert(frame(2, 20'000));                  // ...but 2 shows up: 1 was lost
+        // The underrun already concealed slot 1: play 2 next, not a second
+        // concealment of 1 (which would put playout a frame behind for good).
         auto r = jb.pull();
-        QCOMPARE(r.action, Action::Conceal);
-        QCOMPARE(r.distance, 1);
-        QCOMPARE(jb.pull().frame.seq, 2u);
+        QCOMPARE(r.action, Action::Decode);
+        QCOMPARE(r.frame.seq, 2u);
+        QCOMPARE(jb.stats().concealed, 0u);
+        QCOMPARE(jb.stats().lostAfterUnderrun, 1u);
         jb.insert(frame(1, 21'000)); // straggler is just late, no boost
         QCOMPARE(jb.targetFrames(), 1);
         QCOMPARE(jb.stats().late, 1u);
+    }
+
+    void burstLossAfterUnderrunConcealsOnlyTheRest()
+    {
+        JitterBuffer jb;
+        jb.insert(frame(0, 0));
+        jb.pull();
+        QCOMPARE(jb.pull().action, Action::Underrun); // slot 1 concealed while waiting
+        jb.insert(frame(3, 30'000));                  // 1 and 2 lost
+        auto r = jb.pull();
+        QCOMPARE(r.action, Action::Conceal);          // only slot 2 is left to conceal...
+        QCOMPARE(r.frame.seq, 3u);
+        QCOMPARE(r.distance, 1);                      // ...with 3's LBRR
+        r = jb.pull();
+        QCOMPARE(r.action, Action::Decode);
+        QCOMPARE(r.frame.seq, 3u);
+        QCOMPARE(jb.stats().concealed, 1u);
+        QCOMPARE(jb.stats().lostAfterUnderrun, 1u);
+    }
+
+    void repeatedUnderrunThenLateFrameStillPlays()
+    {
+        // Only a slot that turns out lost is skipped: a late one still plays.
+        JitterBuffer jb;
+        jb.insert(frame(0, 0));
+        jb.pull();
+        QCOMPARE(jb.pull().action, Action::Underrun);
+        QCOMPARE(jb.pull().action, Action::Underrun);
+        jb.insert(frame(1, 25'000));
+        jb.insert(frame(2, 25'000));
+        QCOMPARE(jb.pull().frame.seq, 1u);
+        QCOMPARE(jb.pull().frame.seq, 2u);
+        QCOMPARE(jb.stats().lostAfterUnderrun, 0u);
     }
 
     void jitterRaisesTarget()

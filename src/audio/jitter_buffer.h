@@ -64,6 +64,7 @@ public:
     struct Stats {
         uint64_t received = 0, decoded = 0, concealed = 0, underruns = 0;
         uint64_t late = 0, duplicates = 0, dropped = 0, resets = 0, lateAfterWait = 0;
+        uint64_t lostAfterUnderrun = 0; // slots already concealed by an underrun, then skipped
     };
 
     JitterBuffer() : JitterBuffer(Config{}) {}
