@@ -2,9 +2,8 @@
 
 #include "audio/audio_io.h"
 #include "audio/audio_processor.h"
-#include "audio/drift_resampler.h"
-#include "audio/jitter_buffer.h"
 #include "audio/opus_codec.h"
+#include "audio/playout_engine.h"
 
 #include <QString>
 
@@ -90,25 +89,19 @@ public:
 private:
     void onPacket(const uint8_t* data, size_t len, int64_t arrivalUs);
     void process(const int16_t* in, int16_t* out, int frames);
-    void decodeOne(int64_t nowUs);
     void encodeAndSend();
     void analyse(const int16_t* pcm, int n);
-    double playoutRatio();
 
     Config cfg_;
     net::MediaTransport& transport_;
     std::unique_ptr<AudioIO> io_;
     OpusEncoderWrapper enc_;
-    OpusDecoderWrapper dec_;
     AudioProcessor apm_;
 
-    // receive side
-    mutable std::mutex jbMutex_;
-    JitterBuffer jb_;
+    // receive side: jitter buffer -> decoder -> drift-compensated playout
+    PlayoutEngine playout_;
 
     // audio-thread state
-    DriftResampler playout_;          // decoded audio, drift-compensated on the way out
-    double smoothedBufferedSamples_ = 0;
     int16_t capFrame_[kFrameSamples]{};
     int capCount_ = 0;
     int64_t capStartUs_ = 0;
@@ -120,13 +113,11 @@ private:
     std::atomic<uint64_t> callbacks_{0}, lateCallbacks_{0};
     std::atomic<int> minCbFrames_{1 << 30}, maxCbFrames_{0};
     std::atomic<int64_t> maxGapUs_{0};
-    std::atomic<double> ratio_{1.0};
     int64_t lastCallbackUs_ = 0;
 
     std::atomic<bool> muted_{false};
     std::atomic<int64_t> clockOffsetUs_{0};
     std::atomic<uint64_t> framesSent_{0}, bytesSent_{0};
-    std::atomic<uint64_t> concealDred_{0}, concealFec_{0}, concealPlc_{0};
 
     mutable std::mutex statsMutex_;
     std::deque<double> latencies_;

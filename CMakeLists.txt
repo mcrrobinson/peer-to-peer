@@ -41,6 +41,7 @@ add_library(p2pcore STATIC
     src/net/cc/congestion_controller.h src/net/cc/congestion_controller.cpp
     src/audio/jitter_buffer.h   src/audio/jitter_buffer.cpp
     src/audio/drift_resampler.h src/audio/drift_resampler.cpp
+    src/audio/playout_engine.h  src/audio/playout_engine.cpp
     src/audio/opus_codec.h      src/audio/opus_codec.cpp
     src/audio/audio_processor.h src/audio/audio_processor.cpp
     src/audio/audio_io.h        src/audio/audio_io.cpp

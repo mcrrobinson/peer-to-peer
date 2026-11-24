@@ -27,6 +27,17 @@ uint64_t getU64(const uint8_t* p) { return uint64_t(getU32(p)) << 32 | getU32(p 
 AudioPipeline::AudioPipeline(Config cfg, net::MediaTransport& transport)
     : cfg_(std::move(cfg)), transport_(transport)
 {
+    playout_.onDecoded = [this](const EncodedFrame& f, int64_t playAtUs) {
+        const double latMs = double(playAtUs - (f.captureUs - clockOffsetUs_.load())) / 1000.0;
+        std::lock_guard lock(statsMutex_);
+        latencies_.push_back(latMs);
+        while (latencies_.size() > kLatencyWindow) latencies_.pop_front();
+    };
+    playout_.onBlock = [this](const JitterBuffer::Result& r, int16_t* pcm, int n) {
+        if (apm_.active())
+            for (int off = 0; off + kFrameSamples <= n; off += kFrameSamples) apm_.processRender(pcm + off);
+        if (r.action != JitterBuffer::Action::Silence) analyse(pcm, n);
+    };
 }
 
 AudioPipeline::~AudioPipeline()
@@ -43,7 +54,7 @@ bool AudioPipeline::start(QString* error)
 {
     cfg_.opus.sampleRate = kSampleRate;
     cfg_.opus.channels = 1;
-    if (!enc_.init(cfg_.opus) || !dec_.init(kSampleRate, 1)) {
+    if (!enc_.init(cfg_.opus) || !playout_.init()) {
         if (error) *error = QStringLiteral("opus init failed");
         return false;
     }
@@ -81,8 +92,7 @@ void AudioPipeline::onPacket(const uint8_t* data, size_t len, int64_t arrivalUs)
     f.captureUs = int64_t(getU64(data + 8));
     f.arrivalUs = arrivalUs;
     f.data.assign(data + kAudioHeader, data + len);
-    std::lock_guard lock(jbMutex_);
-    jb_.insert(std::move(f));
+    playout_.insert(std::move(f));
 }
 
 // --------------------------------------------------------------- audio thread
@@ -102,9 +112,7 @@ void AudioPipeline::process(const int16_t* in, int16_t* out, int frames)
     lastCallbackUs_ = now;
 
     // Playout first, so the echo source can loop it straight back.
-    const double ratio = playoutRatio();
-    while (playout_.size() < playout_.required(frames, ratio)) decodeOne(now);
-    playout_.pull(out, frames, ratio);
+    playout_.pull(out, frames, now);
 
     for (int i = 0; i < frames; ++i) {
         int16_t s = 0;
@@ -125,75 +133,6 @@ void AudioPipeline::process(const int16_t* in, int16_t* out, int frames)
             capCount_ = 0;
         }
     }
-}
-
-void AudioPipeline::decodeOne(int64_t nowUs)
-{
-    JitterBuffer::Result r;
-    {
-        std::lock_guard lock(jbMutex_);
-        r = jb_.pull();
-    }
-
-    int16_t pcm[5760]; // up to 120 ms
-    int n = 0;
-    switch (r.action) {
-    case JitterBuffer::Action::Silence:
-        std::memset(pcm, 0, sizeof(int16_t) * kFrameSamples);
-        n = kFrameSamples;
-        break;
-    case JitterBuffer::Action::Decode: {
-        n = dec_.decode(r.frame.data.data(), int(r.frame.data.size()), pcm, 5760);
-        if (n <= 0) n = dec_.plc(pcm, kFrameSamples);
-        const int64_t playAt = nowUs + int64_t(playout_.buffered()) * 1'000'000 / kSampleRate;
-        const double latMs = double(playAt - (r.frame.captureUs - clockOffsetUs_.load())) / 1000.0;
-        std::lock_guard lock(statsMutex_);
-        latencies_.push_back(latMs);
-        while (latencies_.size() > kLatencyWindow) latencies_.pop_front();
-        break;
-    }
-    case JitterBuffer::Action::Conceal: {
-        OpusDecoderWrapper::Method m{};
-        n = dec_.conceal(r.frame.data.data(), int(r.frame.data.size()), r.distance, pcm, kFrameSamples, &m);
-        (m == OpusDecoderWrapper::Method::Dred ? concealDred_ : m == OpusDecoderWrapper::Method::Fec ? concealFec_
-                                                                                                        : concealPlc_)
-            .fetch_add(1, std::memory_order_relaxed);
-        break;
-    }
-    case JitterBuffer::Action::Underrun:
-        n = dec_.plc(pcm, kFrameSamples);
-        break;
-    }
-    if (n <= 0) {
-        std::memset(pcm, 0, sizeof(int16_t) * kFrameSamples);
-        n = kFrameSamples;
-    }
-
-    if (apm_.active())
-        for (int off = 0; off + kFrameSamples <= n; off += kFrameSamples) apm_.processRender(pcm + off);
-    if (r.action != JitterBuffer::Action::Silence) analyse(pcm, n);
-
-    playout_.push(pcm, n);
-}
-
-double AudioPipeline::playoutRatio()
-{
-    // Steer playout speed so that buffered audio (jitter buffer + decoded
-    // backlog) tracks the jitter-buffer target. A proportional controller on
-    // a ~200 ms smoothed level absorbs sound-card clock drift (hundreds of
-    // ppm) and drains bursts without audible frame drops. Clamped to +-2 %.
-    int level = 0, target = 1;
-    {
-        std::lock_guard lock(jbMutex_);
-        level = jb_.levelFrames();
-        target = jb_.targetFrames();
-    }
-    const double buffered = double(level) * kFrameSamples + playout_.buffered();
-    smoothedBufferedSamples_ += 0.05 * (buffered - smoothedBufferedSamples_);
-    const double desired = double(target) * kFrameSamples + kFrameSamples / 2.0;
-    const double ratio = std::clamp(1.0 + 0.5 * (smoothedBufferedSamples_ - desired) / kSampleRate, 0.98, 1.02);
-    ratio_.store(ratio, std::memory_order_relaxed);
-    return ratio;
 }
 
 void AudioPipeline::encodeAndSend()
@@ -250,16 +189,14 @@ AudioPipeline::Stats AudioPipeline::stats() const
     Stats s;
     s.framesSent = framesSent_.load();
     s.bytesSent = bytesSent_.load();
-    {
-        std::lock_guard lock(jbMutex_);
-        s.jb = jb_.stats();
-        s.targetMs = jb_.targetFrames() * 10;
-        s.levelMs = jb_.levelFrames() * 10;
-        s.jitterP95Ms = jb_.jitterP95Ms();
-    }
-    s.concealDred = concealDred_.load();
-    s.concealFec = concealFec_.load();
-    s.concealPlc = concealPlc_.load();
+    const PlayoutEngine::Stats ps = playout_.stats();
+    s.jb = ps.jb;
+    s.targetMs = ps.targetFrames * 10;
+    s.levelMs = ps.levelFrames * 10;
+    s.jitterP95Ms = ps.jitterP95Ms;
+    s.concealDred = ps.concealDred;
+    s.concealFec = ps.concealFec;
+    s.concealPlc = ps.concealPlc;
     {
         std::lock_guard lock(statsMutex_);
         if (!latencies_.empty()) {
@@ -279,7 +216,7 @@ AudioPipeline::Stats AudioPipeline::stats() const
     s.maxCallbackFrames = maxCbFrames_.load();
     s.maxCallbackGapMs = double(maxGapUs_.load()) / 1000.0;
     s.lateCallbacks = lateCallbacks_.load();
-    s.driftPpm = (ratio_.load() - 1.0) * 1e6;
+    s.driftPpm = (ps.ratio - 1.0) * 1e6;
     s.processingActive = apm_.active();
     s.echoCancel = apm_.echoCancel();
     s.noiseSuppress = apm_.noiseSuppress();
