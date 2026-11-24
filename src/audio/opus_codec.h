@@ -72,14 +72,26 @@ public:
     // falling back to LBRR (distance == 1) and then PLC. Reports which
     // method was used.
     enum class Method { Dred, Fec, Plc };
+    // A burst calls this once per lost frame with the same |next|, deepest
+    // first; the DRED parse (which runs the RDOVAE decoder) happens once per
+    // packet and the shallower frames reuse it.
     int conceal(const uint8_t* next, int nextLen, int distance, int16_t* pcm, int frameSamples, Method* used);
     int plc(int16_t* pcm, int frameSamples);
+    uint64_t dredParses() const { return dredParses_; }
 
 private:
+    // Samples of DRED in |next| covering |offset| samples before it (re-parsing
+    // only when the packet changes or a deeper offset is asked for), or <= 0.
+    int dredAvailable(const uint8_t* next, int nextLen, int offset);
+
     OpusDecoder* dec_ = nullptr;
     OpusDREDDecoder* dredDec_ = nullptr;
     OpusDRED* dred_ = nullptr;
     int sampleRate_ = 48000;
+    std::vector<uint8_t> dredPacket_; // packet dred_ was parsed from
+    int dredParsedFor_ = -1;          // offset (samples) that parse was asked to cover
+    int dredAvail_ = 0;
+    uint64_t dredParses_ = 0;
 };
 
 } // namespace p2p::audio
