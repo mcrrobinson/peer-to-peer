@@ -264,6 +264,22 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       its tail by dropping ~6 frames/s at the sender (those never count in latency); hybrid sends
       every frame at +72 ms p95. Also fixed: a stale call test that expected every loss to cost
       a keyframe (flaky since the native encoder recovers without one).
+      - [x] Incremental decoder. The receiver re-ran a dense elimination over every pending
+            equation on each parity packet and each late packet of a hole, and subtracted every
+            covered packet's symbol from each parity even when it brought nothing new (all
+            covered packets known, or a combination of the rows held) — on the receive thread,
+            under the stream lock. Now the equations stay in reduced row echelon form (a few row
+            operations per packet; a row down to its pivot is a rebuilt packet) and the symbol
+            pass runs only for a parity that adds a pivot. The old decoder stays as a test
+            reference (`tests/window_fec_reference.h`): same packets rebuilt on 180 traces
+            (5–25% bursty loss, resends; superset asserted). Thread CPU per packet,
+            60 fps, 200-packet keyframes, NACK resends, release: 15% loss / bursts of 20
+            19.2 → 6.1 µs, worst call 2.6–2.9 → 0.4 ms; 30% / bursts of 40 23.7 → 10.3 µs,
+            worst 1.2 → 0.4 ms. Most of the mean gain at 15% is the skipped symbol pass (dense
+            + that skip alone: 7.2 µs); the echelon form is the worst-call gain (1.5 → 0.4 ms
+            at 30%). Not done from the same idea: moving FEC off the receive thread (ordering
+            races with NACK/assembler for sub-ms calls) and deferring NACKs for parity in flight
+            (adds latency when that parity is lost).
     - WebRTC A/B (`tools/webrtc_ab/`: Chrome loopback page — two RTCPeerConnections, host UDP,
       stock settings — sending a 1920x1080 canvas redrawn at 60 fps that flashes like
       `--video-source flash`, switch times on CLOCK_MONOTONIC via a local server, so
