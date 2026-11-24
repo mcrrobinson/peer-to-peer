@@ -107,7 +107,10 @@ JitterBuffer::Result JitterBuffer::pull()
     // stall's worth arriving at once): playing it would put the call
     // seconds behind, so keep only the newest target's worth.
     if (levelFrames() > targetFrames() + cfg_.flushExcessFrames) {
-        discardTo(maxSeq_ - uint32_t(targetFrames()) + 1);
+        // In slots; snap to the start of a frame so a 20 ms frame isn't cut in half.
+        uint32_t to = maxEnd_ - uint32_t(targetFrames());
+        if (auto it = q_.lower_bound(to); it != q_.end()) to = it->first;
+        discardTo(to);
     } else if (levelFrames() > targetFrames() + cfg_.hardTrimExcessFrames) {
         // Last-resort trim if we've been sitting far above target for a while.
         if (++excessPulls_ >= cfg_.excessPullsBeforeDrop) {
