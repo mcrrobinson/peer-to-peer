@@ -289,7 +289,9 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     const int fps = source_ ? std::max(1, source_->fps()) : 60;
     const bool cc = cfg_.congestionControl && transport_.congestionControlEnabled();
     const int64_t now = nowUs();
-    lossEstimate_ = transport_.ccStats().lossRate;
+    const auto ccStats = transport_.ccStats();
+    lossEstimate_ = ccStats.lossRate;
+    const bool window = cfg_.fec == VideoStreamConfig::Fec::Window || cfg_.fec == VideoStreamConfig::Fec::Hybrid;
 
     // (Re)build the ladder for this source size: first frame, or a shared
     // window / screen that changed size.
@@ -301,6 +303,8 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
         auto rungs = cc ? buildLadder(cfg_.bitrateKbps, cfg_.minBitrateKbps, f->width, f->height, text ? 10 : fps)
                         : std::vector<Rung>{{cfg_.bitrateKbps, f->width, f->height}};
         ladder_ = std::make_unique<RungSelector>(std::move(rungs));
+        // Fill probes pad with window parity, so they need the window code.
+        ladder_->setFillProbes(cc && window);
         encoder_.reset();
         ladderSrcW_ = f->width;
         ladderSrcH_ = f->height;
@@ -312,6 +316,10 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
         // What the controller leaves for this encoder: minus audio, minus FEC overhead.
         const double avail = double(transport_.targetBps() - transport_.streamBps(net::wire::kAudio));
         const double budget = std::max(0.0, avail) * share_.load() / (1.0 + lastFecRate_) / 1000.0;
+        if (const uint64_t ev = ccStats.delayEvents + ccStats.lossEvents + ccStats.ceEvents; ev != ccEvents_) {
+            ccEvents_ = ev;
+            ladder_->onCongestion(now);
+        }
         if (ladder_->update(budget, now)) {
             const auto& r = ladder_->rung();
             qCInfo(lcVideo).noquote() << QStringLiteral("rate ladder -> %1 kbps %2x%3 (budget %4 kbps)")
@@ -330,6 +338,10 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
             st_.budgetKbps = budget;
             st_.rungSwitches = ladder_->switches();
         }
+        // Fill probe: top up to the probe rate (with this frame's FEC),
+        // never above the controller's budget.
+        const double fill = ladder_->fillKbps();
+        fillBps_ = fill > 0 ? std::min(std::max(0.0, avail) * share_.load(), fill * 1000.0 * (1.0 + lastFecRate_)) : 0.0;
         // Don't stack frames behind a backed-up pacer: skip this one.
         skipQueueUs_ = 1'500'000 / fps;
         if (transport_.pacerQueueUs() > 1'500'000 / fps) {
@@ -376,8 +388,16 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
     int64_t encodedUs = 0;
     double fecRate = 0;
     const uint8_t codecId = uint8_t(sel_.codec);
-    const bool window = cfg_.fec == VideoStreamConfig::Fec::Window || cfg_.fec == VideoStreamConfig::Fec::Hybrid;
     int windowFrames = 0, perFrameFrames = 0;
+    // Fill probe: what this frame interval may carry in total.
+    double fillBytes = 0;
+    if (fillBps_ > 0 && window) {
+        if (lastFillUs_) fillBytes = fillBps_ / 8e6 * double(std::clamp<int64_t>(now - lastFillUs_, 0, 1'500'000 / fps));
+        lastFillUs_ = now;
+    } else {
+        lastFillUs_ = 0;
+        padCredit_ = 0;
+    }
     // Window FEC: about 50 ms of frames per parity packet; data fragments
     // leave room for the parity framing.
     windowFec_.setWindow(std::clamp(fps / 20 + 1, 2, 8));
@@ -415,10 +435,13 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
         SentFrame sent;
         sent.id = frameId_++;
         sent.sentUs = t0;
+        size_t frameBytes = 0, largest = 0;
         packetizeFrame(
             sent.id, f->captureUs, isKey, codecId, data, size, maxPayload,
             [&](const uint8_t* p, size_t n) {
                 transport_.sendPaced(net::wire::kMedia, streamId_, p, n);
+                frameBytes += n;
+                largest = std::max(largest, n);
                 auto h = FragmentHeader::read(p, n);
                 if (h && h->isParity()) {
                     ++parity;
@@ -431,11 +454,24 @@ void VideoSendStream::onFrame(std::shared_ptr<VideoFrame> f)
                 }
             },
             opt);
-        if (window)
-            for (const auto& pkt : windowFec_.endFrame(sent.id, windowRate, net::wire::kMaxPayload)) {
+        if (window) {
+            // Fill probe padding: parity packets are about the size of the
+            // largest data packet; whatever the frame and its FEC leave of
+            // the fill, in whole packets (the rest carries over).
+            int extra = 0;
+            if (fillBytes > 0) {
+                const double est = double(std::min(net::wire::kMaxPayload, largest + WindowFecEncoder::overhead(windowFec_.window())));
+                const double fecBytes = windowRate * double(frameBytes);
+                padCredit_ = std::max(-est, padCredit_ + fillBytes - double(frameBytes) - fecBytes);
+                extra = std::max(0, int(padCredit_ / est));
+                padCredit_ -= extra * est;
+                fillBytes = 0; // one top-up per frame interval
+            }
+            for (const auto& pkt : windowFec_.endFrame(sent.id, windowRate, net::wire::kMaxPayload, extra)) {
                 transport_.sendPaced(net::wire::kMedia, streamId_, pkt.data(), pkt.size());
                 ++parity;
             }
+        }
         if (cfg_.nack) {
             std::lock_guard l(historyMutex_);
             historyBytes_ += sent.bytes;

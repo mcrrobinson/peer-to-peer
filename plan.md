@@ -131,6 +131,26 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       Verified with real netem `bottleneck` + GUI (camera 1080p60 one way, pattern back):
       `--cc off` → 87–90% loss, video ~1 frame / 30 s, 0.4–1 s latency, ~40% audio concealed;
       `--cc on` → 59 fps both ways, p95 40–75 ms, audio <1% concealed, ~58 ms.
+      (h) Fill probes (branch `feat/cc-encoder-model-unlock`). Theory: an encoder below its rung
+      (VT never pads) keeps delivered low, the app-limited hold (target ≤ 1.6× delivered) keeps the
+      budget under the 1.57× rung a step up needs, and the ladder locks. Change: with window FEC,
+      a step up needs a fill probe: ≥ 2 s after a switch and 1 s after a congestion signal, the
+      stream tops up to 1.1× the next rung (never above the budget) with extra window parity;
+      steps if the budget covers it for 2 s; a CC event or budget < rung fails it (hold 10→80 s,
+      settle 3 s), 8 s without the step holds 10 s. CC unchanged (judging app-limited by the
+      commanded rung would grow the target on bytes never sent; padding grows it on real ones).
+      Test: `LinkSim` model encoder (rung × undershoot, 1 s RC lag, keyframe 4× P on size change,
+      frame skip), 2 Mbps / 10 ms, undershoot 0.65, steady 60 s: rung 960 → 1372 (≈ 48 → 69% of
+      the link; bytes 32 → 47%: the encoder still undershoots), p95 queue 9.9 → 14.9 ms (failed
+      1960 probes), 0 loss; encoder then at full rate 20 s: 6 switches (min 672) → 0, p95 18.7 →
+      24.5 ms, 0 loss. Same at 40 ms; 1.5 / 3 Mbps reach 960 / 1960. Full-rate encoder on 2 Mbps:
+      6 switches, 4 failed step ups (each an IDR), min 672 → 0 switches at 1372, p95 24.8 → 22.0 ms.
+      Real VT (`test_call` harness, 2 Mbps / 10 ms, 40 s, detail 2, load avg 25–40, not committed):
+      no lock seen without fill either (climbs to 1372 720p, fails on the size-switch IDR); fill
+      vs none: keyframes 3–7 vs 8–14, switches 1–9 vs 8–14, frames lost 0–2 vs 5–8, p95 50–129 vs
+      56–84 ms. Plain pattern (~360 kbps) never congests, stays at 4000. **Open:** whether VT
+      undershoots mid rungs with real camera content (the lock's premise) is unmeasured; the
+      `rungKbps` stat only updates on an encoder re-open (stale after live same-size switches).
 - [x] **7 Screen share** — xdg-desktop-portal ScreenCast over QtDBus (monitor or window, embedded
       cursor, restore token per instance so later shares skip the picker) → PipeWire stream
       (BGRx/RGBx SHM) → swscale to NV12 BT.709 (`screen_capture_pipewire.cpp`). Second send/recv

@@ -40,6 +40,25 @@ public:
     //    after a failed probe only a budget below 70% of the rung drops us.
     bool update(double budgetKbps, int64_t nowUs);
 
+    // Fill probes, for encoders that undershoot their rung (VideoToolbox
+    // never pads): delivered then stays far below the rung, the
+    // controller's app-limited hold keeps the target below what the next
+    // rung needs, and the ladder never steps up. With fill probes on, a
+    // step up needs a probe first: from 2 s after the last switch (and 1 s
+    // after the last congestion signal) the stream tops what it sends up
+    // to fillKbps() (1.1x the next rung, never above the controller's
+    // budget) with parity, so the target can grow on real delivered bytes. The step happens once the budget has covered
+    // the next rung with 10% headroom for 2 s of filling. A congestion
+    // signal or a budget below the current rung fail the probe: the next
+    // rung is then held like a failed step up (10 s, doubling up to 80 s),
+    // with no keyframe or size change spent. 8 s without the step (the
+    // budget stopped short, no queue) holds it for 10 s.
+    void setFillProbes(bool on) { fill_ = on; }
+    void onCongestion(int64_t nowUs); // the controller cut its target
+    double fillKbps() const;          // 0 = no probe running
+    uint64_t fillProbes() const { return fills_; }
+    uint64_t failedFillProbes() const { return failedFills_; }
+
     int index() const { return cur_; }
     const Rung& rung() const { return ladder_[size_t(cur_)]; }
     const std::vector<Rung>& ladder() const { return ladder_; }
@@ -48,6 +67,7 @@ public:
 
 private:
     int fits(double kbps) const; // best rung with rate <= kbps (or the last)
+    void failFill(int64_t nowUs, bool congested); // congested: the probe overloaded the link
 
     std::vector<Rung> ladder_;
     int cur_ = 0;
@@ -57,6 +77,10 @@ private:
     bool probing_ = false;
     int64_t probeStartUs_ = 0, settleUntilUs_ = 0;
     std::vector<int64_t> holdUntilUs_, backoffUs_; // per rung
+    bool fill_ = false;
+    int64_t fillStartUs_ = 0;      // 0 = no fill probe running
+    int64_t lastCongestionUs_ = 0; // fill probes start only after a quiet second
+    uint64_t fills_ = 0, failedFills_ = 0;
 };
 
 } // namespace p2p::video

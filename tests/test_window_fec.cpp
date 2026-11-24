@@ -196,6 +196,39 @@ private slots:
         const auto r = run(20, [](int) { return 3000; }, 0.0, 4, [](uint64_t, bool) { return false; }, rng);
         QCOMPARE(r.parity, 0);
     }
+
+    void extraParityPadsAndRepairs()
+    {
+        // A fill probe's padding with no loss-driven FEC: |extra| packets
+        // per frame, capped at the window's data packets, and they repair.
+        std::mt19937 rng(7);
+        WindowFecEncoder enc(2);
+        WindowFecDecoder dec;
+        std::map<uint64_t, Packet> sent;
+        int rebuilt = 0;
+        for (int f = 0; f < 6; ++f) {
+            for (auto& p : frame(uint32_t(f), 2000, rng, 2)) { // 2 packets
+                enc.add(uint32_t(f), p.data(), p.size());
+                sent[keyOf(p)] = p;
+                if (f == 3) continue; // lost outright
+                dec.onData(p.data(), p.size());
+            }
+            const auto par = enc.endFrame(uint32_t(f), 0.0, kMax, 10);
+            QCOMPARE(int(par.size()), f == 0 ? 2 : 4); // window: 1 frame, then 2 frames x 2 packets
+            for (auto& q : par) {
+                QVERIFY(q.size() <= kMax);
+                for (auto& x : dec.onParity(q.data(), q.size())) {
+                    QCOMPARE(x, sent.at(keyOf(x)));
+                    ++rebuilt;
+                }
+            }
+        }
+        QCOMPARE(rebuilt, 2);
+        // Loss-driven FEC keeps its own credit alongside.
+        WindowFecEncoder e2(4);
+        for (auto& p : frame(0, 3000, rng, 4)) e2.add(0, p.data(), p.size());
+        QCOMPARE(int(e2.endFrame(0, 0.5, kMax, 1).size()), 2); // floor(0.5 x 3) + 1
+    }
 };
 
 QTEST_GUILESS_MAIN(TestWindowFec)

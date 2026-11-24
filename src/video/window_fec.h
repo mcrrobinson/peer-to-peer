@@ -35,8 +35,10 @@ public:
     // consecutive; a new id starts a new frame.
     void add(uint32_t frameId, const uint8_t* payload, size_t len);
     // Frame |frameId| is complete: parity packets for it, about |rate| x
-    // its data packets (fractions carry over to the next frames).
-    std::vector<std::vector<uint8_t>> endFrame(uint32_t frameId, double rate, size_t maxPayload);
+    // its data packets (fractions carry over to the next frames), plus
+    // |extra| more (a fill probe's padding). Never more than the window's
+    // data packets: beyond that parity repairs nothing.
+    std::vector<std::vector<uint8_t>> endFrame(uint32_t frameId, double rate, size_t maxPayload, int extra = 0);
     // Bytes the parity framing adds on top of a data packet: data packets
     // must leave this much room under the payload limit.
     static size_t overhead(int windowFrames);

@@ -136,6 +136,11 @@ private:
     SwsContext* sws_ = nullptr;
     VideoFrame scaledFrame_;
     double lastFecRate_ = 0;
+    // Fill probe (RungSelector::fillKbps): what this stream tops up to with
+    // window parity, and the byte credit left over between frames.
+    double fillBps_ = 0, padCredit_ = 0;
+    int64_t lastFillUs_ = 0;
+    uint64_t ccEvents_ = 0; // the controller's congestion events seen so far
     double fecCap_ = 1.0; // auto FEC may only use the budget left above the current rung
     uint32_t frameId_ = 0;
     WindowFecEncoder windowFec_;

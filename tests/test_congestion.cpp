@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <random>
+#include <vector>
 
 using namespace p2p::net::cc;
 using p2p::video::buildLadder;
@@ -30,13 +32,33 @@ struct LinkSim {
         double randomLoss = 0.0;
         int fps = 60;
         CongestionController::Config cc;
+        // Video from a model encoder behind a RungSelector instead of
+        // exactly the controller's rate (VideoSendStream's loop, simplified).
+        struct Encoder {
+            bool on = false;
+            int maxKbps = 4000, minKbps = 300, width = 1280, height = 720;
+            double undershoot = 1.0;   // output / rung once rate control has settled
+            int64_t lagUs = 1'000'000; // rate control follows a new target this slowly
+            double keyX = 4.0;         // keyframe size in P frames (sent on a size change)
+            bool fill = true;          // fill probes: top up with parity before a step up
+        } enc;
     };
     struct Window {
         double avgTargetBps = 0, avgQueueUs = 0, maxQueueUs = 0, lossRate = 0;
         uint64_t sent = 0, delivered = 0, ceMarked = 0;
+        double p95QueueUs = 0, avgRungKbps = 0, minRungKbps = 0, videoBps = 0, padBps = 0;
+        uint64_t switches = 0, skipped = 0;
     };
 
-    explicit LinkSim(Config c) : cfg(c), cc(c.cc), rng(42) {}
+    explicit LinkSim(Config c) : cfg(c), cc(c.cc), rng(42)
+    {
+        if (cfg.enc.on) {
+            sel = std::make_unique<RungSelector>(
+                buildLadder(cfg.enc.maxKbps, cfg.enc.minKbps, cfg.enc.width, cfg.enc.height, cfg.fps));
+            encBps = cfg.enc.undershoot * sel->rung().kbps * 1000.0;
+            sel->setFillProbes(cfg.enc.fill);
+        }
+    }
 
     Config cfg;
     CongestionController cc;
@@ -55,6 +77,59 @@ struct LinkSim {
     double sumQueue = 0;
     uint64_t queueSamples = 0, lost = 0, targetSamples = 0;
     double sumTarget = 0;
+    std::vector<int64_t> queued;
+    // Model encoder state.
+    std::unique_ptr<RungSelector> sel;
+    double encBps = 0, sumRung = 0, minRung = 0;
+    uint64_t rungSamples = 0, videoBytes = 0, padBytes = 0, skipped = 0, switches0 = 0;
+    int encW = 0;
+    uint64_t ccEvents = 0;
+
+    void queueVideo(size_t bytes, bool pad)
+    {
+        while (bytes > 0) {
+            const size_t n = std::min<size_t>(bytes, 1200);
+            pacerQueue.push_back(n + 40);
+            (pad ? padBytes : videoBytes) += n + 40;
+            bytes -= n;
+        }
+    }
+
+    void encodeFrame()
+    {
+        const double avail = std::max(0.0, double(cc.targetBps() - cc.streamBps(0)));
+        const auto st = cc.stats(now);
+        if (const uint64_t ev = st.delayEvents + st.lossEvents + st.ceEvents; ev != ccEvents) {
+            ccEvents = ev;
+            sel->onCongestion(now);
+        }
+        sel->update(avail / 1000.0, now);
+        const auto& r = sel->rung();
+        sumRung += r.kbps;
+        minRung = rungSamples ? std::min(minRung, double(r.kbps)) : r.kbps;
+        ++rungSamples;
+        const int64_t frameUs = 1'000'000 / cfg.fps;
+        encBps += (cfg.enc.undershoot * r.kbps * 1000.0 - encBps) *
+                  std::min(1.0, double(frameUs) / double(cfg.enc.lagUs));
+        // Don't stack frames behind a backed-up pacer.
+        if (const int64_t pace = cc.pacingBps(now)) {
+            size_t q = 0;
+            for (size_t b : pacerQueue) q += b;
+            if (int64_t(double(q) * 8e6 / double(pace)) > frameUs * 3 / 2) {
+                ++skipped;
+                return;
+            }
+        }
+        double bytes = encBps / 8.0 / cfg.fps * std::uniform_real_distribution<>(0.8, 1.2)(rng);
+        if (r.width != encW) bytes *= cfg.enc.keyX; // re-opened at a new size: keyframe
+        encW = r.width;
+        queueVideo(size_t(bytes), false);
+        // Fill probe: parity up to the probe rate, never above the budget.
+        if (const double fill = sel->fillKbps(); fill > 0) {
+            const double pad = std::min(avail, fill * 1000.0) / 8.0 / cfg.fps - bytes;
+            if (pad > 0) queueVideo(size_t(pad), true);
+        }
+    }
 
     void send(size_t bytes, uint8_t stream)
     {
@@ -77,6 +152,7 @@ struct LinkSim {
         if (ce) ++w.ceMarked;
         inFlight.push_back({linkFreeUs + cfg.delayUs, pn, uint8_t(ce ? 3 : 1)});
         sumQueue += double(queued);
+        this->queued.push_back(queued);
         w.maxQueueUs = std::max(w.maxQueueUs, double(queued));
         ++queueSamples;
     }
@@ -87,7 +163,10 @@ struct LinkSim {
             send(120, 0);
             nextAudioUs = now + 10'000;
         }
-        if (now >= nextFrameUs) {
+        if (now >= nextFrameUs && sel) {
+            encodeFrame();
+            nextFrameUs = now + 1'000'000 / cfg.fps;
+        } else if (now >= nextFrameUs) {
             const double videoBps = std::max(0.0, double(cc.targetBps() - cc.streamBps(0)));
             size_t bytes = size_t(videoBps / 8.0 / cfg.fps);
             while (bytes > 0) {
@@ -128,8 +207,24 @@ struct LinkSim {
         w = {};
         sumQueue = sumTarget = 0;
         queueSamples = targetSamples = lost = 0;
+        queued.clear();
+        sumRung = 0;
+        rungSamples = videoBytes = padBytes = skipped = 0;
+        switches0 = sel ? sel->switches() : 0;
         const int64_t end = now + us;
         while (now < end) step();
+        if (!queued.empty()) {
+            std::sort(queued.begin(), queued.end());
+            w.p95QueueUs = double(queued[queued.size() * 95 / 100]);
+        }
+        if (sel) {
+            w.avgRungKbps = rungSamples ? sumRung / double(rungSamples) : 0;
+            w.minRungKbps = minRung;
+            w.videoBps = double(videoBytes) * 8e6 / double(us);
+            w.padBps = double(padBytes) * 8e6 / double(us);
+            w.switches = sel->switches() - switches0;
+            w.skipped = skipped;
+        }
         w.avgTargetBps = targetSamples ? sumTarget / double(targetSamples) : 0;
         w.avgQueueUs = queueSamples ? sumQueue / double(queueSamples) : 0;
         w.lossRate = w.sent ? double(lost) / double(w.sent) : 0;
@@ -145,6 +240,28 @@ void report(const char* label, const LinkSim& s, const LinkSim::Window& w)
           label, w.avgTargetBps / 1e6, double(st.targetBps) / 1e6, w.avgQueueUs / 1000, w.maxQueueUs / 1000,
           w.lossRate * 100, (unsigned long long)w.ceMarked, (unsigned long long)st.delayEvents,
           (unsigned long long)st.lossEvents, (unsigned long long)st.ceEvents, double(st.srttUs) / 1000);
+    if (s.sel)
+        qInfo("%s: rung avg %.0f kbps (min %.0f, now %d), video %.2f Mbps + pad %.2f Mbps (%.0f%% of the link), "
+              "queue p95 %.1f ms, switches %llu, failed probes %llu, skipped %llu",
+              label, w.avgRungKbps, w.minRungKbps, s.sel->rung().kbps, w.videoBps / 1e6, w.padBps / 1e6,
+              100.0 * (w.videoBps + w.padBps) / double(s.cfg.rateBps), w.p95QueueUs / 1000,
+              (unsigned long long)w.switches, (unsigned long long)s.sel->failedProbes(),
+              (unsigned long long)w.skipped);
+}
+
+// A 2 Mbps bottleneck (10 ms each way) with a camera-like source: ladder
+// from 4 Mbps, the controller's range as MediaSession sets it.
+LinkSim::Config ladderLink(double undershoot)
+{
+    LinkSim::Config c;
+    c.rateBps = 2'000'000;
+    c.delayUs = 10'000;
+    c.fps = 30;
+    c.cc.maxBps = 4000 * 1250 + 150'000;
+    c.cc.minBps = 300'000 + 80'000;
+    c.enc.on = true;
+    c.enc.undershoot = undershoot;
+    return c;
 }
 
 } // namespace
@@ -388,6 +505,130 @@ private slots:
         // A severe drop still goes straight down past the previous rung.
         feed(400, 300'000);
         QVERIFY(s.rung().kbps <= 400);
+    }
+
+    void selectorFillProbes()
+    {
+        RungSelector s(buildLadder(4000, 300, 1280, 720, 30)); // 4000, 2800, 1960, 1372, 960, ...
+        s.setFillProbes(true);
+        int64_t t = 1'000'000;
+        auto feed = [&](double kbps, int64_t forUs) {
+            for (int64_t end = t + forUs; t < end; t += 33'000) s.update(kbps, t);
+        };
+        feed(1000, 1'000'000);
+        QCOMPARE(s.rung().kbps, 960);
+        QCOMPARE(s.fillKbps(), 0.0);   // too soon after the switch
+        feed(1000, 1'100'000);
+        QCOMPARE(s.fillKbps(), 1.1 * 1372); // probing the next rung with 10% headroom
+        QCOMPARE(s.fillProbes(), 1u);
+        // The budget never covers the probe: after 8 s it failed, and 1372
+        // is held for 10 s (no fill meanwhile).
+        feed(1200, 7'000'000);
+        QVERIFY(s.fillKbps() > 0);
+        feed(1200, 1'000'000);
+        QCOMPARE(s.failedFillProbes(), 1u);
+        QCOMPARE(s.fillKbps(), 0.0);
+        QCOMPARE(s.rung().kbps, 960);
+        feed(1600, 9'500'000);
+        QCOMPARE(s.fillKbps(), 0.0);
+        QCOMPARE(s.rung().kbps, 960);
+        // After the hold: fill again; with the budget covering 1372 for 2 s, step.
+        feed(1600, 1'000'000);
+        QVERIFY(s.fillKbps() > 0);
+        feed(1600, 1'500'000);
+        QCOMPARE(s.rung().kbps, 1372);
+        QCOMPARE(s.fillKbps(), 0.0);
+        // Next probe (1960) ends with a congestion signal: held for 10 s.
+        feed(1600, 2'100'000);
+        QCOMPARE(s.fillKbps(), 1.1 * 1960);
+        s.onCongestion(t);
+        QCOMPARE(s.fillKbps(), 0.0);
+        QCOMPARE(s.failedFillProbes(), 2u);
+        feed(2500, 8'000'000); // held: no fill, no step up however big the budget
+        QCOMPARE(s.rung().kbps, 1372);
+        // A budget below the current rung while filling fails the probe too.
+        feed(1600, 3'000'000);
+        QVERIFY(s.fillKbps() > 0);
+        feed(1300, 33'000);
+        QCOMPARE(s.fillKbps(), 0.0);
+        QCOMPARE(s.failedFillProbes(), 3u);
+        QCOMPARE(s.failedProbes(), 0u); // no step up was taken back
+    }
+
+    // An encoder that undershoots its rung (VideoToolbox doesn't pad):
+    // delivered stays far below the rung, so the controller's app-limited
+    // hold keeps the target below what the next rung needs and the ladder
+    // locks. Fill probes top the stream up with parity before a step up.
+    void ladderLockWithUndershootingEncoder_data()
+    {
+        QTest::addColumn<int64_t>("rate");
+        QTest::addColumn<int64_t>("delay");
+        QTest::addColumn<bool>("fill");
+        QTest::addColumn<int>("best"); // best rung a full-rate encoder fits with 10% headroom
+        QTest::newRow("2M no fill") << int64_t(2'000'000) << int64_t(10'000) << false << 1372;
+        QTest::newRow("2M fill") << int64_t(2'000'000) << int64_t(10'000) << true << 1372;
+        QTest::newRow("2M 40ms fill") << int64_t(2'000'000) << int64_t(40'000) << true << 1372;
+        QTest::newRow("1.5M fill") << int64_t(1'500'000) << int64_t(10'000) << true << 960;
+        QTest::newRow("3M fill") << int64_t(3'000'000) << int64_t(10'000) << true << 1960;
+    }
+    void ladderLockWithUndershootingEncoder()
+    {
+        QFETCH(int64_t, rate);
+        QFETCH(int64_t, delay);
+        QFETCH(bool, fill);
+        QFETCH(int, best);
+        auto c = ladderLink(0.65);
+        c.rateBps = rate;
+        c.delayUs = delay;
+        c.enc.fill = fill;
+        LinkSim s(c);
+        report("undershoot 0.65: first 40 s", s, s.run(40'000'000));
+        const auto w = s.run(60'000'000);
+        report("undershoot 0.65: steady 60 s", s, w);
+        qInfo("fill probes %llu, failed %llu", (unsigned long long)s.sel->fillProbes(),
+              (unsigned long long)s.sel->failedFillProbes());
+        // Motion: the encoder now spends the whole rung.
+        s.cfg.enc.undershoot = 1.0;
+        const auto m = s.run(20'000'000);
+        report("undershoot 0.65 -> 1.0 (motion)", s, m);
+        if (!fill) {
+            QVERIFY(w.avgRungKbps < best); // locked below what fits
+            return;
+        }
+        QVERIFY2(w.minRungKbps >= best, qPrintable(QString::number(w.minRungKbps)));
+        QVERIFY2(w.p95QueueUs <= 25'000, qPrintable(QString::number(w.p95QueueUs)));
+        QVERIFY2(w.lossRate < 0.005, qPrintable(QString::number(w.lossRate)));
+        // When the encoder catches up the rung was proven: no loss, short
+        // queue, no step down.
+        QVERIFY2(m.minRungKbps >= best, qPrintable(QString::number(m.minRungKbps)));
+        QVERIFY2(m.p95QueueUs <= 25'000, qPrintable(QString::number(m.p95QueueUs)));
+        QVERIFY2(m.lossRate < 0.005, qPrintable(QString::number(m.lossRate)));
+    }
+
+    // The same link with an encoder that spends its rung: fill probes
+    // must not cost queue here, and step ups that fail cost no keyframes.
+    void ladderFullRateEncoder_data()
+    {
+        QTest::addColumn<bool>("fill");
+        QTest::newRow("no fill") << false;
+        QTest::newRow("fill") << true;
+    }
+    void ladderFullRateEncoder()
+    {
+        QFETCH(bool, fill);
+        auto c = ladderLink(1.0);
+        c.enc.fill = fill;
+        LinkSim s(c);
+        s.run(40'000'000);
+        const auto w = s.run(60'000'000);
+        report("full-rate encoder, 2M: steady 60 s", s, w);
+        qInfo("fill probes %llu, failed %llu", (unsigned long long)s.sel->fillProbes(),
+              (unsigned long long)s.sel->failedFillProbes());
+        if (!fill) return;
+        QCOMPARE(w.switches, 0u); // failed probes cost no step up / keyframe
+        QVERIFY2(w.avgRungKbps >= 1300, qPrintable(QString::number(w.avgRungKbps)));
+        QVERIFY2(w.p95QueueUs <= 25'000, qPrintable(QString::number(w.p95QueueUs)));
+        QVERIFY2(w.lossRate < 0.005, qPrintable(QString::number(w.lossRate)));
     }
 };
 

@@ -71,20 +71,22 @@ void WindowFecEncoder::add(uint32_t frameId, const uint8_t* payload, size_t len)
     frames_.back().packets.emplace_back(payload, payload + len);
 }
 
-std::vector<std::vector<uint8_t>> WindowFecEncoder::endFrame(uint32_t frameId, double rate, size_t maxPayload)
+std::vector<std::vector<uint8_t>> WindowFecEncoder::endFrame(uint32_t frameId, double rate, size_t maxPayload,
+                                                             int extra)
 {
     std::vector<std::vector<uint8_t>> out;
     if (frames_.empty() || frames_.back().id != frameId) return out;
+    int n = 0;
     if (rate <= 0) {
         credit_ = 0;
-        return out;
+    } else {
+        credit_ += rate * double(frames_.back().packets.size());
+        n = int(std::floor(credit_));
+        credit_ -= n;
     }
     size_t total = 0;
     for (const auto& f : frames_) total += f.packets.size();
-    credit_ += rate * double(frames_.back().packets.size());
-    int n = int(std::floor(credit_));
-    credit_ -= n;
-    n = std::min<int>(n, int(total));
+    n = std::min<int>(n + std::max(0, extra), int(total));
 
     for (int j = 0; j < n; ++j) {
         // Cover as many of the newest frames as fit in one packet.
