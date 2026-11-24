@@ -46,7 +46,7 @@ Other flags: `--cc on|off`, `--min-video-bitrate`, `--fec auto|off|<pct>`, `--no
   send / ECN read via `IP_RECVTOS`, transport-wide feedback every ~10 ms, pacer thread, link-sim
   thread), `fec` (GF(256) Cauchy Reed-Solomon erasure code),
   `cc/transport_feedback` (RFC 8888-like reports, overlapping ranges), `cc/congestion_controller`.
-- `src/audio`: miniaudio device I/O, Opus 10 ms VOIP 48 kbps max with LBRR *or* DRED (never both),
+- `src/audio`: miniaudio device I/O, Opus 10 ms VOIP 48 kbps max (20 ms frames at ≤ 24 kbps) with LBRR *or* DRED (never both),
   bitrate following the CC target (`audio_rate.h`: audio first, leaving the sending video streams
   their minimum; 12–48 kbps in steps, down at once, up one step per 2 s), decoder complexity 5
   (neural PLC), adaptive jitter buffer (p95 jitter target, DRED→FEC→PLC concealment), drift
@@ -125,6 +125,23 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
       Verified with real netem `bottleneck` + GUI (camera 1080p60 one way, pattern back):
       `--cc off` → 87–90% loss, video ~1 frame / 30 s, 0.4–1 s latency, ~40% audio concealed;
       `--cc on` → 59 fps both ways, p95 40–75 ms, audio <1% concealed, ~58 ms.
+- [x] **Audio wire efficiency** — theory: at 100 pkt/s the 72 B of headers per audio packet
+      (16 B app + 12 transport + 16 AEAD + 28 IP/UDP) cost 57.6 kbps, ~3× the speech at the floor.
+      Change (wire break): audio header 16 → 6 B (u16 seq in 10 ms slots, serial-extended; u32 capture
+      time in 10 µs, extended against local clock + offset; ts dropped = seq × 480, duration from the
+      Opus TOC). `AudioRateController` switches to 20 ms frames when 10 ms would leave ≤ 24 kbps
+      (capped at 24 kbps there), back to 10 ms once 10 ms would get ≥ 40 kbps for 2 s. Jitter buffer
+      keys by slot, frames span 1–2 slots, transit measured from frame end (a switch isn't jitter),
+      conceals one lost frame of the next frame's size (LBRR/DRED offsets in samples); playout aims
+      half a *packet* above target. Costs +10 ms framing (+~5 ms buffering) only in that regime.
+      Tests: header wrap round-trip, frame-size hysteresis, mixed 10/20 ms JB, seeded virtual-time
+      playout (0 underruns 10/20/switching), `audioWireRateOnTightLink` (400 kbps link).
+      Measured there: audio wire 77.8 → 48.7 kbps (deterministic), Opus 20 → 24 kbps. Loss and
+      latency there are bimodal and load-dependent (the link overflows with video floor + FEC,
+      6(g)): interleaved A/B runs gave 0–62% concealed / 75–260 ms latency for *both* builds, so
+      no loss/latency gain is shown; the freed rate goes to video (video budget = target − audio).
+      Slightly more JB underruns at 20 ms in one A/B (0–13 vs 0–7 per 3 s) — watch it. OSCE/BWE
+      not enabled (Homebrew libopus has no DRED/OSCE; benefit unproven).
 - [x] **7 Screen share** — xdg-desktop-portal ScreenCast over QtDBus (monitor or window, embedded
       cursor, restore token per instance so later shares skip the picker) → PipeWire stream
       (BGRx/RGBx SHM) → swscale to NV12 BT.709 (`screen_capture_pipewire.cpp`). Second send/recv

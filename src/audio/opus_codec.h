@@ -17,6 +17,9 @@ namespace p2p::audio {
 // both report the same value.
 int dredRevision();
 
+// Duration of an Opus packet in samples at |sampleRate| (from its TOC), or <0 if invalid.
+int packetSamples(const uint8_t* data, int len, int sampleRate);
+
 // Loss protection carried inside the Opus stream. One or the other: with
 // both on, libopus gives DRED no bits at 10 ms frames, but still runs the
 // DRED encoder network on every frame.
@@ -26,7 +29,7 @@ enum class LossProtection {
 };
 
 // Opus encoder tuned for interactive speech:
-//  * 10 ms frames (5 ms optional), complexity 9
+//  * 10 ms frames, or 20 ms at low bitrates (chosen per encode() call), complexity 9
 //  * VOIP mode (SILK/hybrid -> LBRR in-band FEC available) or
 //    restricted-low-delay (CELT only, 2.5 ms lookahead, no LBRR)
 //  * LBRR or DRED for loss recovery (see LossProtection)
@@ -68,11 +71,12 @@ public:
     bool init(int sampleRate, int channels);
 
     int decode(const uint8_t* data, int len, int16_t* pcm, int frameSamples);
-    // Reconstruct the frame |distance| frames before |next| using DRED,
-    // falling back to LBRR (distance == 1) and then PLC. Reports which
-    // method was used.
+    // Reconstruct |frameSamples| of audio starting |distanceSamples| before
+    // |next| using DRED, falling back to LBRR (when the gap ends at |next|)
+    // and then PLC. Reports which method was used.
     enum class Method { Dred, Fec, Plc };
-    int conceal(const uint8_t* next, int nextLen, int distance, int16_t* pcm, int frameSamples, Method* used);
+    int conceal(const uint8_t* next, int nextLen, int distanceSamples, int16_t* pcm, int frameSamples,
+                Method* used);
     int plc(int16_t* pcm, int frameSamples);
 
 private:

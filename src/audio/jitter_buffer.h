@@ -8,8 +8,9 @@
 namespace p2p::audio {
 
 struct EncodedFrame {
-    uint32_t seq = 0;
-    uint32_t timestamp = 0;   // in samples
+    uint32_t seq = 0;         // in frameSamples units (10 ms): a 20 ms frame advances it by 2
+    uint32_t timestamp = 0;   // in samples (seq * frameSamples)
+    int slotCount = 1;            // duration in frameSamples units
     int64_t captureUs = 0;    // sender clock
     int64_t arrivalUs = 0;    // receiver clock
     std::vector<uint8_t> data;
@@ -17,7 +18,9 @@ struct EncodedFrame {
 
 // Adaptive audio jitter buffer, tuned for low delay.
 //
-// The playout side pulls one frame per frame interval. The target depth is
+// Sequence numbers count 10 ms slots; a frame may cover several (20 ms
+// frames at low bitrates), and the frame size may change mid-stream.
+// The playout side pulls one frame at a time. The target depth is
 // derived from the p95 of packet delay variation over a ~2 s window (plus a
 // small margin), so on a quiet LAN it settles at a single frame. A frame
 // that was waited for and then arrived late temporarily raises the target
@@ -47,7 +50,8 @@ public:
     enum class Action {
         Silence,  // not started yet
         Decode,   // frame holds the packet to decode
-        Conceal,  // frame (if non-empty) is the next available packet, |distance| frames ahead
+        Conceal,  // frame (if non-empty) is the next available packet, |distance| slots ahead;
+                  // conceal |slotCount| slots (the whole gap, at most one frame of |frame|'s size)
         Underrun, // nothing to play; conceal without advancing
     };
 
@@ -55,6 +59,7 @@ public:
         Action action = Action::Silence;
         EncodedFrame frame;
         int distance = 0;
+        int slotCount = 1;    // slots this result plays out (Decode: the frame's duration)
     };
 
     struct Stats {
@@ -81,7 +86,7 @@ private:
     bool havePlayhead_ = false;
     bool started_ = false;
     uint32_t playhead_ = 0;
-    uint32_t maxSeq_ = 0;
+    uint32_t maxEnd_ = 0;      // end (seq + slots) of the newest frame
 
     std::deque<int64_t> transits_;
     int64_t jitterP95Us_ = 0;

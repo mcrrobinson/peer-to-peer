@@ -17,8 +17,8 @@ int JitterBuffer::targetFrames() const
 
 int JitterBuffer::levelFrames() const
 {
-    if (q_.empty() || maxSeq_ < playhead_) return 0;
-    return int(maxSeq_ - playhead_ + 1);
+    if (q_.empty() || maxEnd_ <= playhead_) return 0;
+    return int(maxEnd_ - playhead_);
 }
 
 void JitterBuffer::insert(EncodedFrame f)
@@ -26,7 +26,7 @@ void JitterBuffer::insert(EncodedFrame f)
     if (!havePlayhead_) {
         havePlayhead_ = true;
         playhead_ = f.seq;
-        maxSeq_ = f.seq;
+        maxEnd_ = f.seq;
     } else if (f.seq < playhead_) {
         if (!started_ && playhead_ - f.seq < uint32_t(cfg_.maxTargetFrames)) {
             playhead_ = f.seq; // reordered start of stream
@@ -37,7 +37,7 @@ void JitterBuffer::insert(EncodedFrame f)
     } else if (f.seq - playhead_ > kResetGapFrames) {
         q_.clear();
         playhead_ = f.seq;
-        maxSeq_ = f.seq;
+        maxEnd_ = f.seq;
         started_ = false;
         transits_.clear();
         ++st_.resets;
@@ -55,7 +55,8 @@ void JitterBuffer::insert(EncodedFrame f)
         pullsSinceUnderrun_ = 0;
     }
     updateJitter(f);
-    maxSeq_ = std::max(maxSeq_, f.seq);
+    f.slotCount = std::max(f.slotCount, 1);
+    maxEnd_ = std::max(maxEnd_, f.seq + uint32_t(f.slotCount));
     ++st_.received;
     q_.emplace(f.seq, std::move(f));
 }
@@ -63,8 +64,10 @@ void JitterBuffer::insert(EncodedFrame f)
 void JitterBuffer::updateJitter(const EncodedFrame& f)
 {
     // Transit time up to an unknown constant (clock offset); only its
-    // variation matters.
-    const int64_t transit = f.arrivalUs - int64_t(f.timestamp) * 1'000'000 / cfg_.sampleRate;
+    // variation matters. Measured from the frame's end, which is when the
+    // sender could send it, so a frame-size switch isn't seen as jitter.
+    const int64_t endSamples = int64_t(f.timestamp) + int64_t(std::max(f.slotCount, 1)) * cfg_.frameSamples;
+    const int64_t transit = f.arrivalUs - endSamples * 1'000'000 / cfg_.sampleRate;
     transits_.push_back(transit);
     while (transits_.size() > cfg_.windowPackets) transits_.pop_front();
 
@@ -93,8 +96,9 @@ JitterBuffer::Result JitterBuffer::pull()
     // Last-resort trim if we've been sitting far above target for a while.
     if (levelFrames() > targetFrames() + cfg_.hardTrimExcessFrames) {
         if (++excessPulls_ >= cfg_.excessPullsBeforeDrop) {
-            q_.erase(playhead_);
-            ++playhead_;
+            const auto it = q_.find(playhead_);
+            playhead_ += it != q_.end() ? uint32_t(it->second.slotCount) : 1;
+            if (it != q_.end()) q_.erase(it);
             ++st_.dropped;
             excessPulls_ = 0;
         }
@@ -110,8 +114,9 @@ JitterBuffer::Result JitterBuffer::pull()
     if (auto it = q_.find(playhead_); it != q_.end()) {
         r.action = Action::Decode;
         r.frame = std::move(it->second);
+        r.slotCount = r.frame.slotCount;
         q_.erase(it);
-        ++playhead_;
+        playhead_ += uint32_t(r.slotCount);
         ++st_.decoded;
         return r;
     }
@@ -120,8 +125,11 @@ JitterBuffer::Result JitterBuffer::pull()
         r.action = Action::Conceal;
         r.frame = next->second; // copy: still needed for its own playout
         r.distance = int(next->first - playhead_);
+        // One lost frame at a time, assumed the size of the next one (in-band
+        // FEC carries exactly that frame); a shorter gap is concealed whole.
+        r.slotCount = std::min(r.distance, next->second.slotCount);
         if (underrunPending_ && underrunSeq_ == playhead_) underrunPending_ = false; // lost, not late
-        ++playhead_;
+        playhead_ += uint32_t(r.slotCount);
         ++st_.concealed;
         return r;
     }
