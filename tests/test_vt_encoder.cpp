@@ -140,6 +140,29 @@ VideoFrame boxScaled(const VideoFrame& ref, int w, int h)
     return o;
 }
 
+// A page of "text": rows of small dark glyph-like boxes on white, laid out
+// from |seed| (sharp edges everywhere: what a screen share codes worst).
+void textPage(VideoFrame& f, uint32_t seed)
+{
+    auto rnd = [&] { return (seed = seed * 1103515245u + 12345u) >> 16; };
+    std::memset(f.y(), 235, size_t(f.width) * size_t(f.height));
+    std::memset(f.uv(), 128, size_t(f.width) * size_t(f.height) / 2);
+    for (int row = 8; row + 14 < f.height; row += 18)
+        for (int x = 8; x + 10 < f.width;) {
+            const int gw = 4 + int(rnd() % 6);
+            if (rnd() % 7 == 0) { // a space
+                x += 6;
+                continue;
+            }
+            const uint32_t shape = rnd();
+            for (int y = 0; y < 12; ++y)
+                for (int i = 0; i < gw; ++i)
+                    if ((shape >> ((y / 3) * 4 + i * 4 / gw)) & 1)
+                        f.y()[size_t(row + y) * size_t(f.width) + size_t(x + i)] = 30;
+            x += gw + 2;
+        }
+}
+
 } // namespace
 
 class TestVtEncoder : public QObject {
@@ -472,6 +495,47 @@ private slots:
             QVERIFY(out && !err);
             QCOMPARE(int(out->colour), int(c));
         }
+    }
+
+    // Repeats of an unchanged picture after a change (the screen sources'
+    // +50/+150/+400 ms schedule): does VideoToolbox spend them refining a
+    // page it first coded coarsely? A new page arrives as a P-frame at a
+    // tight rate, then the same input again. Report only. Measured
+    // (2026-11-24, M3): new page 30 KB at 13.7 dB, repeats 96-734 B, still
+    // 13.7 dB -- VideoToolbox does not refine a P-frame on identical input
+    // (a keyframe does: 35.6 -> 38.9 dB in 2 repeats). With
+    // MaxAllowedFrameQP 34 (spike, not shipped): 167 KB at 31 dB, +1 dB per
+    // repeat, every other frame dropped -- ~0.9 s of a 1.5 Mbps link, past
+    // the pacer's 200 ms age limit.
+    void repeatsRefineAChangedPage()
+    {
+        VideoEncoder enc;
+        if (!openNative(enc, 1280, 720, 1500)) QSKIP("no native VideoToolbox HEVC encoder");
+        VideoDecoder dec;
+        QString why;
+        QVERIFY(dec.init(p2p::media::Codec::HEVC, false, &why));
+        VideoFrame page;
+        page.allocate(1280, 720);
+        QString line;
+        for (int i = 0; i < 36; ++i) {
+            // 30 frames of a page changing every 10, then a new one held still.
+            if (i <= 30) textPage(page, i < 30 ? 7u + uint32_t(i / 10) : 99u);
+            std::vector<uint8_t> bits;
+            QVERIFY(enc.encode(
+                page, i == 0, [&](const uint8_t* d, size_t n, bool) { bits.insert(bits.end(), d, d + n); },
+                uint32_t(i)));
+            if (bits.empty()) {
+                if (i >= 30) line += QStringLiteral(" [%1: dropped]").arg(i - 30);
+                continue;
+            }
+            bool err = false;
+            auto out = dec.decode(bits.data(), bits.size(), &err);
+            QVERIFY(out && !err);
+            QVERIFY(out->ensureCpu());
+            if (i >= 30)
+                line += QStringLiteral(" [%1: %2 B %3 dB]").arg(i - 30).arg(bits.size()).arg(lumaPsnr(*out, page), 0, 'f', 1);
+        }
+        qInfo("new page at 1.5 Mbps, then repeats:%s", qPrintable(line));
     }
 };
 

@@ -392,6 +392,25 @@ Congestion control (phase 6), in `MediaTransport` because it sees every packet:
             display) skips without the permission — not granted here, so not yet run. Not checked:
             declining the picker (one try: no cancel callback seen; left as is), menu-bar Stop,
             the picker in `--headless` (no NSApplication).
+            Change-driven repeats (2026-11-24, branch `feat/screen-change-driven-refresh`): with the
+            flat 1 s repeat a last change the sender skipped (pacer backlog) or that was lost whole
+            (the receiver only sees the id gap on a later frame) stayed stale ~1 s.
+            `screen_repeat_policy.h`: repeats at +50/+150/+400 ms after a change, then 1/s; a
+            skipped picture (new `VideoSource::frameSkipped()`, called by the send stream when the
+            pacer skips) is offered again every 1.5 frame times (keeps its capture time) — longer
+            than a frame so a following new frame pre-empts it. SCK timer re-armed to the next due
+            time instead of a 100 ms tick. PipeWire (Linux) unchanged (no-op default).
+            `test_screen_repeat` (virtual time, 5 seeds × 120 s, bursts of 1–4 changes, stale =
+            last change → receiver shows it), flat → change-driven, ms: skips p95 1060 → 116, max
+            1102 → 116; 3 % whole-frame loss p99 1065 → 115, max 1751 → 215; both p99 1641 → 186,
+            max 2091 → 191; p50 unchanged; ~1.7 more (near-empty) frames/s while bursts come.
+            Spike (`test_vt_encoder::repeatsRefineAChangedPage`, report only): VT does **not**
+            refine a P-coded new page on identical input (1280×720 text page at 1.5 Mbps: 30 KB at
+            13.7 dB, repeats ~100 B, still 13.7 dB; a keyframe does refine, 35.6 → 38.9 dB), so the
+            repeats are loss probes / skip retries, not refinement. `MaxAllowedFrameQP` 34 gave
+            31 dB but 167 KB frames (~0.9 s of the link, past the pacer's 200 ms age limit) and
+            dropped every other frame: not shipped; the MSE probe not done either. Text at a starved
+            rate stays poor (open).
       - [x] 5 App bundle (2026-11-23). `p2pcall` builds as `p2pcall.app` (`macos/Info.plist.in`:
             camera / microphone / local network usage strings, macOS 14 minimum for the picker),
             `codesign` after every link (`P2P_CODESIGN_IDENTITY`, default `-` = ad hoc),
