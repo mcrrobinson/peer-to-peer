@@ -62,6 +62,11 @@ add_library(p2pcore STATIC
     src/app/call_controller.h   src/app/call_controller.cpp
 )
 target_include_directories(p2pcore PUBLIC src)
+# Test tooling: received-picture quality and the raw clip source. The
+# metrics run per pixel on a worker thread: optimise them even in Debug.
+target_sources(p2pcore PRIVATE src/video/video_quality.h src/video/video_quality.cpp
+                               src/video/clip_source.h src/video/clip_source.cpp)
+set_source_files_properties(src/video/video_quality.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 target_link_libraries(p2pcore
     PUBLIC  Qt6::Core Qt6::Network PkgConfig::SODIUM
     PRIVATE PkgConfig::FFMPEG PkgConfig::OPUS)
@@ -213,4 +218,11 @@ if(P2P_BUILD_TESTS)
                               "-framework Metal" "-framework CoreVideo")
         add_test(NAME test_video_view COMMAND test_video_view)
     endif()
+endif()
+
+# Received-picture quality metrics (src/video/video_quality.h).
+if(P2P_BUILD_TESTS)
+    qt_add_executable(test_video_quality tests/test_video_quality.cpp)
+    target_link_libraries(test_video_quality PRIVATE p2pcore Qt6::Test)
+    add_test(NAME test_video_quality COMMAND test_video_quality)
 endif()

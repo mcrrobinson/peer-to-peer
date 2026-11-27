@@ -76,6 +76,8 @@ std::unique_ptr<VideoSource> createScreenSource(const ScreenConfig& cfg, std::fu
 class TestPatternSource : public VideoSource {
 public:
     static constexpr int kCodeBits = 32;
+    // The code strip covers [0, kStripRight) x [0, kStripBottom) of the luma.
+    static constexpr int kStripRight = 1176, kStripBottom = 56;
     TestPatternSource(int width, int height, int fps, int detailPct = 0)
         : w_(width & ~1), h_(height & ~1), fps_(fps), detail_(detailPct) {}
     ~TestPatternSource() override { stop(); }
@@ -86,6 +88,9 @@ public:
 
     // |detailPct|: CaptureConfig::patternDetail.
     static void render(VideoFrame& f, uint32_t frameNo, int detailPct = 0);
+    // Just the frame-number code strip, over whatever |f| holds (a clip).
+    // |f| must be at least kStripRight + 8 wide and kStripBottom tall.
+    static void stampCode(VideoFrame& f, uint32_t frameNo);
     // Reads the frame number back from a (decoded) frame; nullopt if unreadable.
     static std::optional<uint32_t> readCode(const VideoFrame& f);
 

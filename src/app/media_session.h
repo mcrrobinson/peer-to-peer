@@ -27,6 +27,7 @@ public:
         double simulatedLoss = 0.0; // fraction of outgoing packets to drop (testing)
         double simulatedBurst = 1.0; // mean loss burst length in packets (testing)
         net::MediaTransport::LinkSim linkSim; // simulated bottleneck on outgoing media (testing)
+        video::QualityRef qualityRef;         // score the received camera video against this (testing)
     };
 
     explicit MediaSession(Config cfg);

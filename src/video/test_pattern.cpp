@@ -12,6 +12,8 @@ constexpr int kBlock = 32;   // code block size (luma pixels)
 constexpr int kMargin = 16;
 constexpr int kPitch = 36;   // block spacing
 constexpr uint8_t kBlack = 16, kWhite = 235;
+static_assert(TestPatternSource::kStripRight == kMargin - 8 + kPitch * TestPatternSource::kCodeBits + 16);
+static_assert(TestPatternSource::kStripBottom == kMargin + kBlock + 8);
 } // namespace
 
 bool TestPatternSource::start(Callback cb, QString* error)
@@ -91,6 +93,14 @@ void TestPatternSource::render(VideoFrame& f, uint32_t frameNo, int detailPct)
             }
         }
     }
+    stampCode(f, frameNo);
+}
+
+void TestPatternSource::stampCode(VideoFrame& f, uint32_t frameNo)
+{
+    const int w = f.width;
+    uint8_t* y = f.y();
+    uint8_t* uv = f.uv();
     // Frame-number code: black backing strip, then one block per bit (MSB first).
     for (int row = kMargin - 8; row < kMargin + kBlock + 8; ++row)
         std::memset(y + size_t(row) * size_t(w) + kMargin - 8, kBlack, size_t(kPitch * kCodeBits + 16));

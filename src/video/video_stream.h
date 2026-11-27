@@ -7,6 +7,8 @@
 #include "video/video_packetizer.h"
 #include "video/window_fec.h"
 #include "video/video_source.h"
+#include "video/clip_source.h"
+#include "video/video_quality.h"
 
 #include <QString>
 
@@ -26,7 +28,7 @@ class MediaTransport;
 namespace p2p::video {
 
 struct VideoStreamConfig {
-    enum class Source { Camera, Pattern, Flash, Screen, None };
+    enum class Source { Camera, Pattern, Flash, Screen, None, Clip };
     // Window: sliding-window FEC across frames (window_fec.h) at the Auto rate.
     // Hybrid: per frame, Auto's per-frame parity when its rounded-up cost
     // fits the spare budget, else the frame goes to the window code.
@@ -35,6 +37,7 @@ struct VideoStreamConfig {
     CaptureConfig capture;             // camera, and the pattern's size / rate
     ScreenConfig screen;               // Source::Screen
     QString flashLog;                  // Source::Flash: where its switch times go
+    ClipConfig clip;                   // Source::Clip
     std::function<void(QString)> onSourceEnded; // the screen source stopped by itself
     int bitrateKbps = 12000;       // the maximum with congestion control, else fixed
     int minBitrateKbps = 300;
@@ -176,6 +179,8 @@ public:
         double pathLoss = 0; // last measured, before recovery
         int width = 0, height = 0;
         QString decoder;
+        QualityStats quality;         // received picture vs. the sender's (--quality-ref)
+        FreezeCounter::Stats freeze;  // gaps between decoded frames
     };
 
     VideoReceiveStream(media::StreamSelection sel, net::MediaTransport& t, uint8_t streamId, QString hubName,
@@ -190,6 +195,8 @@ public:
     // The sender restarted its source (screen share stopped): its test
     // pattern numbering starts again.
     void resetPatternCheck() { resetPattern_ = true; }
+    // Score sampled frames against the sender's pattern / clip (before start()).
+    void setQualityRef(const QualityRef& ref) { quality_ = std::make_unique<QualityMeter>(ref); }
     Stats stats() const;
 
 private:
@@ -237,6 +244,8 @@ private:
     mutable int64_t rateAtUs_ = 0;
     mutable double kbps_ = 0, fps_ = 0;
     std::atomic<uint64_t> bytesIn_{0};
+    std::unique_ptr<QualityMeter> quality_;
+    FreezeCounter freeze_; // under statsMutex_
 };
 
 } // namespace p2p::video

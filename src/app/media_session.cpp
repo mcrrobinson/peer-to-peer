@@ -63,6 +63,37 @@ QString formatDisplay(const video::FrameHub::DisplayStats& d)
         .arg(d.shownFps, 0, 'f', 1);
 }
 
+// One grep-able line: cumulative quality, then the last 10 s; freezes likewise.
+QString formatQuality(const video::QualityStats& q, const video::FreezeCounter::Stats& fz)
+{
+    auto agg = [](const video::QualityStats::Agg& a) {
+        return QStringLiteral("psnr-y avg %1 p5 %2 ssim %3 samples %4")
+            .arg(a.psnrAvg, 0, 'f', 2)
+            .arg(a.psnrP5, 0, 'f', 2)
+            .arg(a.ssimAvg, 0, 'f', 4)
+            .arg(a.samples);
+    };
+    QString s = QStringLiteral("\n     quality ");
+    if (!q.error.isEmpty())
+        s += QStringLiteral("error (%1)").arg(q.error);
+    else if (!q.enabled)
+        s += QStringLiteral("off");
+    else
+        s += QStringLiteral("%1 dropped %2 unreadable %3 | 10s %4 | cost avg %5 ms max %6 ms")
+                 .arg(agg(q.total))
+                 .arg(q.dropped)
+                 .arg(q.unreadable)
+                 .arg(agg(q.window))
+                 .arg(q.costAvgMs, 0, 'f', 1)
+                 .arg(q.costMaxMs, 0, 'f', 1);
+    return s + QStringLiteral(" | freeze %1 total %2 ms (%3 ms/min) | 10s freeze %4 total %5 ms")
+                   .arg(fz.freezes)
+                   .arg(fz.frozenMs, 0, 'f', 0)
+                   .arg(fz.frozenMsPerMin, 0, 'f', 0)
+                   .arg(fz.windowFreezes)
+                   .arg(fz.windowFrozenMs, 0, 'f', 0);
+}
+
 QString formatRecv(const char* label, const video::VideoReceiveStream::Stats& v)
 {
     return QStringLiteral("\n%22 rx %1 %2x%3 %4 fps %5 kbps | dec %6 avg %7 ms err %8 | lost %9 skipped %10 "
@@ -92,7 +123,7 @@ QString formatRecv(const char* label, const video::VideoReceiveStream::Stats& v)
         .arg(QLatin1String(label))
         .arg(v.recoverSent) +
            (v.stages.isEmpty() ? QString() : QStringLiteral("\n     stages ms avg/p95: %1").arg(v.stages)) +
-           formatDisplay(v.display);
+           formatDisplay(v.display) + formatQuality(v.quality, v.freeze);
 }
 } // namespace
 
@@ -143,6 +174,7 @@ bool MediaSession::start(const crypto::SessionKeys& keys, const QHostAddress& re
     if (recvCamera) {
         videoRecv_ = std::make_unique<video::VideoReceiveStream>(*recvCamera, transport_, net::wire::kCamera,
                                                                  QStringLiteral("remote"), cfg_.video.nack);
+        if (cfg_.qualityRef.enabled()) videoRecv_->setQualityRef(cfg_.qualityRef);
         videoRecv_->setClockOffsetUs(clockOffsetUs_);
         videoRecv_->attach();
     }

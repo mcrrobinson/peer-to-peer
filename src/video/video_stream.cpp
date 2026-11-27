@@ -205,7 +205,12 @@ bool VideoSendStream::start(QString* error)
         source_ = std::make_unique<TestPatternSource>(c.width, c.height, c.fps, c.patternDetail);
         if (!source_->start(onFrame, error)) return false;
     }
-    sendingPattern_ = cfg_.source == VideoStreamConfig::Source::Pattern;
+    if (cfg_.source == VideoStreamConfig::Source::Clip) {
+        source_ = createClipSource(cfg_.clip);
+        if (!source_->start(onFrame, error)) return false;
+    }
+    // A clip carries the pattern's frame code too.
+    sendingPattern_ = cfg_.source == VideoStreamConfig::Source::Pattern || cfg_.source == VideoStreamConfig::Source::Clip;
     if (source_) {
         std::lock_guard l(statsMutex_);
         st_.source = source_->description();
@@ -676,8 +681,11 @@ void VideoReceiveStream::decodeLoop()
             std::optional<uint32_t> code;
             if (f.flags & FragmentHeader::kTestPattern) code = TestPatternSource::readCode(*out);
             FrameHub::instance().publish(hubName_, out);
+            // Off this thread: the meter takes a sample only if it is idle.
+            if (quality_ && (f.flags & FragmentHeader::kTestPattern)) quality_->offer(out, t1);
 
             std::lock_guard sl(statsMutex_);
+            freeze_.onFrame(t1);
             ++st_.decoded;
             if (f.recovered) ++st_.recoveredDecoded;
             decodeSumMs_ += double(t1 - t0) / 1000.0;
@@ -728,6 +736,9 @@ VideoReceiveStream::Stats VideoReceiveStream::stats() const
     }
     s.stages = stages_.format();
     s.display = FrameHub::instance().displayStats(hubName_);
+    const int64_t now = nowUs();
+    s.freeze = freeze_.stats(now);
+    if (quality_) s.quality = quality_->stats(now);
     return s;
 }
 

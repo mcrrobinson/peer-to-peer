@@ -1,6 +1,7 @@
 #include "app/call_controller.h"
 #include "net/crypto.h"
 #include "video/codec_probe.h"
+#include "video/video_quality.h"
 
 #include <QCommandLineParser>
 #include <QDir>
@@ -73,7 +74,7 @@ int main(int argc, char** argv)
     cli.addOptions({instanceOpt, nameOpt, portOpt, connectOpt, autoAcceptOpt, noDiscoveryOpt, headlessOpt,
                     exitAfterOpt, preferAv1Opt, audioSourceOpt, audioIoOpt, noApmOpt, audioBitrateOpt,
                     audioLowDelayOpt, periodOpt, simLossOpt, noMediaOpt, aecOpt, nsOpt, agcOpt});
-    QCommandLineOption videoSourceOpt("video-source", "Video to send: camera, pattern, flash (for tools/latency_probe) or none.", "src", "camera");
+    QCommandLineOption videoSourceOpt("video-source", "Video to send: camera, pattern, flash (for tools/latency_probe), clip:<file> (raw NV12, see --clip-size) or none.", "src", "camera");
 #ifdef Q_OS_MACOS
     QCommandLineOption cameraOpt("camera", "Camera: default, or a unique ID or part of the name.", "device", "default");
 #else
@@ -122,6 +123,18 @@ int main(int argc, char** argv)
     cli.addOptions({videoSourceOpt, cameraOpt, videoSizeOpt, videoFpsOpt, videoBitrateOpt, cameraFormatOpt, cameraDecodeOpt, decodeOutputOpt, encoderOpt, fecOpt,
                     noNackOpt, simBurstOpt, audioFecOpt, ccOpt, minBitrateOpt, simRateOpt, simDelayOpt, simQueueOpt,
                     simCeOpt, flashLogOpt, shareScreenOpt, screenSourceOpt, screenBitrateOpt});
+    // Testing: received-picture quality (and a realistic source for it).
+    QCommandLineOption patternDetailOpt("pattern-detail", "Test pattern: % of pixels replaced with noise (0 = smooth gradient).",
+                                        "pct", "0");
+    QCommandLineOption clipSizeOpt("clip-size", "Frame size of --video-source / --quality-ref clip:<file>.", "WxH",
+                                   "1920x1080");
+    QCommandLineOption clipFpsOpt("clip-fps", "Frame rate of --video-source clip:<file>.", "fps", "30");
+    QCommandLineOption qualityRefOpt("quality-ref",
+                                     "Score the received video against the sender's source at its own size: "
+                                     "WxH[:detail] (its --video-size and --pattern-detail) or clip:<file>.",
+                                     "ref");
+    QCommandLineOption qualityEveryOpt("quality-every", "With --quality-ref: score every Nth frame.", "n", "3");
+    cli.addOptions({patternDetailOpt, clipSizeOpt, clipFpsOpt, qualityRefOpt, qualityEveryOpt});
     // Testing: tools/latency_probe needs the call's video in view.
     QCommandLineOption onTopOpt("on-top", "Keep the window above other windows (latency measurements).");
     cli.addOption(onTopOpt);
@@ -173,7 +186,10 @@ int main(int argc, char** argv)
     else if (vsrc == "pattern") video.source = VSource::Pattern;
     else if (vsrc == "flash") video.source = VSource::Flash;
     else if (vsrc == "none") video.source = VSource::None;
-    else {
+    else if (vsrc.startsWith("clip:")) {
+        video.source = VSource::Clip;
+        video.clip.path = vsrc.mid(5);
+    } else {
         std::fprintf(stderr, "unknown --video-source %s\n", qPrintable(vsrc));
         return 1;
     }
@@ -219,6 +235,25 @@ int main(int argc, char** argv)
     sim.queueUs = int64_t(std::max(1.0, cli.value(simQueueOpt).toDouble()) * 1000);
     sim.ceThresholdUs = int64_t(std::max(0.0, cli.value(simCeOpt).toDouble()) * 1000);
     video.flashLog = cli.value(flashLogOpt);
+    video.capture.patternDetail = std::clamp(cli.value(patternDetailOpt).toInt(), 0, 100);
+    const QStringList cwh = cli.value(clipSizeOpt).split('x');
+    if (cwh.size() != 2 || cwh[0].toInt() < 64 || cwh[1].toInt() < 64) {
+        std::fprintf(stderr, "--clip-size must look like 1920x1080\n");
+        return 1;
+    }
+    video.clip.width = cwh[0].toInt() & ~1;
+    video.clip.height = cwh[1].toInt() & ~1;
+    video.clip.fps = std::clamp(cli.value(clipFpsOpt).toInt(), 1, 240);
+    if (cli.isSet(qualityRefOpt)) {
+        QString err;
+        auto ref = p2p::video::parseQualityRef(cli.value(qualityRefOpt), video.clip.width, video.clip.height, &err);
+        if (!ref) {
+            std::fprintf(stderr, "%s\n", qPrintable(err));
+            return 1;
+        }
+        ref->every = std::max(1, cli.value(qualityEveryOpt).toInt());
+        opts.mediaConfig.qualityRef = *ref;
+    }
 
     // Screen share: same transport / recovery settings as the camera.
     auto& screen = opts.mediaConfig.screen;
