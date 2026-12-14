@@ -3,6 +3,7 @@
 #include "app/call_controller.h"
 #include "net/crypto.h"
 
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QSignalSpy>
 #include <QTcpServer>
@@ -30,6 +31,7 @@ struct Impair {
     p2p::net::MediaTransport::LinkSim link; // bottleneck on this peer's outgoing media
     bool cc = true;
     int patternDetail = 0; // CaptureConfig::patternDetail of the video source
+    int width = 1280, height = 720, fps = 30, kbps = 4000; // video source / maximum rate
 };
 
 std::unique_ptr<CallController> makePeer(const QString& name, bool autoAccept, MediaCaps caps = navi10Caps(),
@@ -48,11 +50,11 @@ std::unique_ptr<CallController> makePeer(const QString& name, bool autoAccept, M
     o.mediaConfig.simulatedLoss = simLoss;
     // Synthetic video too: tests must never grab the real camera.
     o.mediaConfig.video.source = p2p::video::VideoStreamConfig::Source::Pattern;
-    o.mediaConfig.video.capture.width = 1280;
-    o.mediaConfig.video.capture.height = 720;
-    o.mediaConfig.video.capture.fps = 30;
+    o.mediaConfig.video.capture.width = imp.width;
+    o.mediaConfig.video.capture.height = imp.height;
+    o.mediaConfig.video.capture.fps = imp.fps;
     o.mediaConfig.video.capture.patternDetail = imp.patternDetail;
-    o.mediaConfig.video.bitrateKbps = 4000;
+    o.mediaConfig.video.bitrateKbps = imp.kbps;
     o.mediaConfig.simulatedBurst = imp.burst;
     o.mediaConfig.audio.opus.inbandFec = !imp.audioDred;
     o.mediaConfig.video.fec = imp.fec;
@@ -365,6 +367,52 @@ private slots:
         QCOMPARE(tx.framesSkipped, 0u);
         QCOMPARE(tx.keyframes, 1u);
         QCOMPARE(rx.assembler.nacked, 0u);
+    }
+
+    void startupOnConstrainedLink()
+    {
+        // 1080p60 at up to 12 Mbps into 600 kbps / 20 ms / 2% loss both ways:
+        // frames lost in the first 3 s (the start-at-max ramp).
+        Impair imp;
+        imp.link.rateBps = 600'000;
+        imp.link.delayUs = 20'000;
+        imp.loss = 0.02;
+        imp.patternDetail = qEnvironmentVariableIsSet("DETAIL") ? qEnvironmentVariableIntValue("DETAIL") : 2;
+        imp.width = 1920;
+        imp.height = 1080;
+        imp.fps = 60;
+        imp.kbps = 12000;
+        auto a = makePeer("alice", false, navi10Caps(), 0.0, imp);
+        auto b = makePeer("bob", true, navi10Caps(), 0.0, imp);
+        a->callAddress(addrOf(*b));
+        QTRY_COMPARE(b->state(), State::InCall);
+        QTRY_VERIFY(b->mediaSession() && a->mediaSession());
+        QElapsedTimer t;
+        t.start();
+        QString trace;
+        for (int i = 0; i < 6; ++i) {
+            QTest::qWait(500);
+            trace += QStringLiteral(" %1/%2").arg(b->mediaSession()->videoRecvStats()->assembler.framesLost)
+                         .arg(b->mediaSession()->videoRecvStats()->decoded);
+        }
+        qInfo("trace lost/decoded per 0.5s:%s", qPrintable(trace));
+        const auto rx3 = *b->mediaSession()->videoRecvStats();
+        const auto tx3 = *a->mediaSession()->videoSendStats();
+        QTest::qWait(3000);
+        const auto rx = *b->mediaSession()->videoRecvStats();
+        const auto tx = *a->mediaSession()->videoSendStats();
+        qInfo("startup 600k: t=3s lost %llu decoded %llu skipped %llu keyframes %llu pli %llu retx %llu miss %llu | "
+              "t=6s lost %llu decoded %llu skipped %llu rung %d kbps, latency avg %.1f p95 %.1f ms",
+              (unsigned long long)rx3.assembler.framesLost, (unsigned long long)rx3.decoded,
+              (unsigned long long)tx3.framesSkipped, (unsigned long long)tx3.keyframes,
+              (unsigned long long)rx3.pliSent, (unsigned long long)tx3.retransmitted,
+              (unsigned long long)tx3.retransmitMisses, (unsigned long long)rx.assembler.framesLost,
+              (unsigned long long)rx.decoded, (unsigned long long)tx.framesSkipped, tx.rungKbps, rx.latencyAvgMs,
+              rx.latencyP95Ms);
+        qInfo("startup 600k: %s", qPrintable(a->mediaSession()->statsText()));
+        QCOMPARE(rx.patternBad, 0u);
+        a->hangup();
+        QTRY_COMPARE(b->state(), State::Idle);
     }
 
     void screenShareStartsStopsAndRestarts()
